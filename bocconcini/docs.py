@@ -439,7 +439,7 @@ class Digest:
         self._seen: set = set()
         self.recent: List[Block] = []
         self.stats: Dict[str, int] = {"text_blocks": 0, "code_blocks": 0, "model_calls": 0, "model_failures": 0,
-                                      "notes_cut": 0, "pieces_lost": 0}
+                                      "notes_cut": 0, "pieces_lost": 0, "code_verbatim_evicted": 0}
 
     # -- feeding -------------------------------------------------------------
     def feed(self, piece: str) -> None:
@@ -516,6 +516,7 @@ class Digest:
             while len(self.recent) > 1 and sum(estimate_tokens(b.text, "python") for b in self.recent) \
                     > self.code_verbatim_tokens:
                 self.recent.pop(0)                    # the outline stays, only the verbatim copy goes
+                self.stats["code_verbatim_evicted"] += 1
 
     # -- reading -------------------------------------------------------------
     @property
@@ -545,12 +546,11 @@ class Digest:
 
         notes, outlines, recent, omitted = self.text_notes, list(self.outlines), list(self.recent), 0
         if (self.stats.get("pieces_lost") or self.stats.get("pieces_unreliable")
-                or self.stats.get("notes_cut_merge")):
-            notes = (notes + "\n[WARNING: %d piece(s) of the document were lost or read from a truncated "
-                     "context: that content is MISSING or UNRELIABLE. Say so if the "
+                or self.stats.get("notes_cut_merge") or self.stats.get("code_verbatim_evicted")):
+            notes = (notes + "\n[WARNING: %d piece(s) of the document were lost, read from a truncated context, or had their code bodies evicted from verbatim memory (outlines remain): that content is MISSING or UNRELIABLE. Say so if the "
                      "question needs it.]"
                      % (self.stats.get("pieces_lost", 0) + self.stats.get("pieces_unreliable", 0)
-                        + self.stats.get("notes_cut_merge", 0))).strip()
+                        + self.stats.get("notes_cut_merge", 0) + self.stats.get("code_verbatim_evicted", 0))).strip()
         out = render(notes, omitted, outlines, recent)
         while ntok(out) > budget and len(recent) > 1:
             recent.pop(0)
@@ -621,7 +621,7 @@ def analyze(client: Any, source: Union[str, Sequence[str]], question: str, *, mo
                          on_progress=on_progress, chars_per_token=cpt)
     d.stats["pieces_unreliable"] = flags["truncated"]
     log.info("digest: %s", d.stats)
-    lost = d.stats.get("pieces_lost", 0) + flags["truncated"]
+    lost = d.stats.get("pieces_lost", 0) + d.stats.get("code_verbatim_evicted", 0) + flags["truncated"]
     if lost:
         log.warning("digest lost %d piece(s): the document is incomplete", lost)
         if strict:

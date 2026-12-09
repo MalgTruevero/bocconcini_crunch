@@ -295,13 +295,13 @@ def _cpt(kind: str) -> float:
     return 2.5 if kind in ("json", "jsonish") else 2.8 if kind == "python" else 3.2
 
 
-def estimate_tokens(text: Any, kind: str = "text") -> int:
+def estimate_tokens(text: Any, kind: str = "text", cpt_override: Optional[float] = None) -> int:
     """Pessimistic: ASCII at ``_cpt`` chars/token, every other character as one token (CJK, emoji)."""
     s = _as_text(text)
     if not s:
         return 0
     ascii_chars = len(s.encode("ascii", "ignore"))
-    return int(ascii_chars / _cpt(kind) + (len(s) - ascii_chars)) + 1
+    return int(ascii_chars / min(cpt_override or _cpt(kind), _cpt(kind)) + (len(s) - ascii_chars)) + 1
 
 
 def _count(text: str, kind: str, counter: Optional[Any]) -> int:
@@ -716,8 +716,8 @@ def iter_chunks(text: str, name: str = "text", *, kind: Optional[str] = None, ma
     n, start = len(text), 0
     while start < n:
         scale = _thermal_scale(temperature_provider)
-        eff_chars = max(50, int(max_chars * scale))
-        eff_tokens = max(20, int(max_tokens * scale))
+        eff_chars = max(1, int(max_chars * scale))
+        eff_tokens = max(1, int(max_tokens * scale))
         min_c = max(1, min(min_chars, eff_chars // 2))
         hard_end = _fit_tokens(text, start, min(n, start + eff_chars), eff_tokens, token_counter, kind)
         if hard_end >= n:
@@ -818,7 +818,9 @@ def profile_get(key: str) -> Optional[Dict[str, float]]:
 
 def profile_update(key: str, tps: Optional[float] = None, prefill_tps: Optional[float] = None,
                    persist: bool = True, overhead: Optional[float] = None,
-                   pessimistic: bool = False) -> None:
+                   pessimistic: bool = False, cpt: Optional[float] = None,
+                   floor: Optional[float] = None, force: bool = False,
+                   authoritative: bool = False) -> None:
     """Merge a measurement into the per-(server, model) profile.
 
     ``pessimistic=True`` keeps the SLOWEST prefill seen instead of averaging it.
@@ -830,20 +832,25 @@ def profile_update(key: str, tps: Optional[float] = None, prefill_tps: Optional[
         _profile_load_locked()
         v = _PROFILE_MEM.setdefault(key, {})
         for name, val, cap in (("tps", tps, 5000.0), ("prefill_tps", prefill_tps, 5000.0),
-                               ("msg_overhead", overhead, 64.0)):
+                               ("msg_overhead", overhead, 64.0), ("cpt", cpt, float("inf")),
+                               ("floor", floor, float("inf"))):
             if val and val > 0:
-                val = min(float(val), cap)
-                if name not in v:
+                val = float(val) if authoritative else min(float(val), cap)
+                if name not in v or authoritative:
                     v[name] = val
                 elif name == "prefill_tps" and pessimistic:
                     v[name] = min(v[name], val)
+                elif name == "floor" and pessimistic:
+                    v[name] = max(v[name], val)
                 else:
                     v[name] = 0.7 * v[name] + 0.3 * val
+        if authoritative and prefill_tps:
+            v["prefill_id"] = True
         v["ts"] = time.time()
         p = _profile_path()
         if not persist or p is None:
             return
-        if time.time() - v.get("_saved", 0) < 60:
+        if not force and time.time() - v.get("_saved", 0) < 60:
             return
         v["_saved"] = time.time()
         try:
@@ -1276,12 +1283,17 @@ _TOOL_TAG = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S | re.I)
 _FENCE = re.compile(r"^```(?:json|tool_call|tool)?\s*(.*?)\s*```$", re.S | re.I)
 
 
-def _as_call(obj: Any, names: Iterable[str]) -> Optional[Dict[str, Any]]:
+def _as_call(obj: Any, names: Iterable[str], string_calls: bool = False) -> Optional[Dict[str, Any]]:
     if not isinstance(obj, dict):
         return None
     fn = obj.get("function") if isinstance(obj.get("function"), dict) else obj
     name = fn.get("name") or fn.get("tool") or fn.get("tool_name") or obj.get("tool") or obj.get("name")
-    if not isinstance(name, str) or name not in names:
+    if not isinstance(name, str):
+        return None
+    if string_calls and name not in names and "(" in name and name.endswith(")"):
+        b, i = name.split("(", 1)
+        name, fn = b.strip(), dict(obj, arguments=_call_args(i[:-1]))
+    if name not in names:
         return None
     args: Any = {}
     for k in ("arguments", "parameters", "args", "input"):
@@ -1304,16 +1316,16 @@ def _as_call(obj: Any, names: Iterable[str]) -> Optional[Dict[str, Any]]:
     return {"id": "", "type": "function", "function": {"name": name, "arguments": arg_s}}
 
 
-def _calls_from_json(candidate: str, names: Iterable[str]) -> List[Dict[str, Any]]:
+def _calls_from_json(candidate: str, names: Iterable[str], string_calls: bool = False) -> List[Dict[str, Any]]:
     try:
         obj = json.loads(candidate)
     except ValueError:
         return []
     items = obj if isinstance(obj, list) else [obj]
-    return [c for c in (_as_call(i, names) for i in items) if c]
+    return [c for c in (_as_call(i, names, string_calls) for i in items) if c]
 
 
-def parse_tool_calls_from_text(text: str, tool_names: Iterable[str]) -> Tuple[List[Dict[str, Any]], str]:
+def parse_tool_calls_from_text(text: str, tool_names: Iterable[str], string_calls: bool = False) -> Tuple[List[Dict[str, Any]], str]:
     """Find tool calls a model wrote as text. Returns (calls, remaining_text).
 
     Deliberately conservative: only names of tools you declared are accepted, and bare JSON
@@ -1324,13 +1336,13 @@ def parse_tool_calls_from_text(text: str, tool_names: Iterable[str]) -> Tuple[Li
         return [], text
     calls: List[Dict[str, Any]] = []
     for m in _TOOL_TAG.finditer(text):
-        calls.extend(_calls_from_json(m.group(1), names))
+        calls.extend(_calls_from_json(m.group(1), names, string_calls))
     if calls:
         rest = _TOOL_TAG.sub("", text).strip()
     else:
         body = text.strip()
         mf = _FENCE.match(body)
-        calls = _calls_from_json(mf.group(1) if mf else body, names) if (mf or body[:1] in "{[") else []
+        calls = _calls_from_json(mf.group(1) if mf else body, names, string_calls) if (mf or body[:1] in "{[") else []
         rest = "" if calls else text
     for i, c in enumerate(calls):
         c["id"] = "call_text_%d" % i
@@ -1591,10 +1603,8 @@ class _Guard:
 # ----------------------------------------------------------------------------
 # Text helpers for continuation and reduction
 # ----------------------------------------------------------------------------
-def _trim_tail(text: str, max_trim: int = 240) -> str:
+def _trim_tail(text: str, max_trim: int) -> str:
     """Drop only the incomplete tail (<= max_trim chars): back to the last line/sentence/word end."""
-    if len(text) < 80:
-        return text
     z0 = max(0, len(text) - max_trim)
     zone = text[z0:]
     cut = -1
@@ -1612,11 +1622,13 @@ def _trim_tail(text: str, max_trim: int = 240) -> str:
     return text[:cut] if cut > 0 else text
 
 
-def _stitch(prev: str, new: str, window: int = 400) -> str:
+def _stitch(prev: str, new: str) -> str:
     """Remove from ``new`` any beginning that repeats the end of ``prev``."""
     if not new:
         return ""
-    tail = prev[-window:]
+    # The overlap cannot exceed either side, and the loop already bounds
+    # itself by min(len(tail), len(new)): a second window was arbitrary.
+    tail = prev
     for k in range(min(len(tail), len(new)), 7, -1):
         if tail.endswith(new[:k]):
             return new[k:]
@@ -1625,8 +1637,8 @@ def _stitch(prev: str, new: str, window: int = 400) -> str:
 
 class _Holdback:
     """Delays the live stream of a continuation turn until it can be de-duplicated."""
-    def __init__(self, emit: Callable[[str], None], ref: str, hold: int = 200) -> None:
-        self.emit, self.ref, self.hold = emit, ref, hold
+    def __init__(self, emit: Callable[[str], None], ref: str) -> None:
+        self.emit, self.ref = emit, ref
         self.buf, self.done = "", False
 
     def __call__(self, delta: str) -> None:
@@ -1634,7 +1646,9 @@ class _Holdback:
             self.emit(delta)
             return
         self.buf += delta
-        if len(self.buf) >= self.hold:
+        # An overlap at least this long requires buf to occur in ref.
+        # Once it does not, waiting cannot reveal a longer one: emit now.
+        if self.buf not in self.ref:
             self.close()
 
     def close(self) -> None:
@@ -1650,10 +1664,35 @@ def _words(question: str) -> List[str]:
     return list(dict.fromkeys(re.findall(r"\w{4,}", (question or "").lower())))[:24]
 
 
-def extract_local(text: str, question: str, max_tokens: int) -> str:
+def _dedup_sentences(s: str) -> str:
+    """Non-destructive: preserve the text verbatim. Repeated sentences are
+    information for the model, not content to delete; lines are never removed,
+    merged or stripped. A multiplicity note may be appended as information.
+    """
+    # If text has indented lines it is likely code/structured data: skip dedup
+    if any(line.startswith((' ', '\t')) and line.strip() for line in s.split('\n')):
+        return s
+
+    counts = {}
+    for p in re.split(r"(?<=[.!?])\s+|\n+", s):
+        p = p.strip()
+        if p:
+            counts[p] = counts.get(p, 0) + 1
+    if len(counts) == sum(counts.values()):
+        return s
+    note = "\n\n[Repeated content: " + "; ".join(f"{p!r} x{n}" for p, n in counts.items() if n > 1) + "]"
+    return s + note
+
+
+def extract_local(text: str, question: str, max_tokens: int, cpt: Optional[float] = None) -> str:
     """Model-free extraction: keep the sentences/lines that mention the question's words."""
-    budget = int(max(20, max_tokens) * 3.2)
+    # One estimator, not a second copy of its constant. Floor 1 is a guard
+    # against a null budget, not a tuned minimum.
+    budget = int(max(1, max_tokens) * (cpt or _cpt("text")))
     s = (text or "").strip()
+    if len(s) <= budget:
+        return s
+    s = _dedup_sentences(s)
     if len(s) <= budget:
         return s
     words = _words(question)
@@ -1665,9 +1704,13 @@ def extract_local(text: str, question: str, max_tokens: int) -> str:
         if sc:
             scored.append((sc, idx))
     if not scored:
-        head = int(budget * 0.6)
-        tail = budget - head - 7
-        return (s[:head] + "\n[...]\n" + s[-tail:]) if tail > 0 else s[:budget]
+        mark = "\n[...]\n"
+        # Symmetric head/tail, marker paid inside the budget. Tail by explicit
+        # index: s[-0:] would return the whole string.
+        half = max(0, (budget - len(mark)) // 2)
+        if not half:
+            return s[:budget]
+        return s[:half] + mark + s[len(s) - half:]
     keep, used = set(), 0
     for _sc, idx in sorted(scored, key=lambda t: (-t[0], t[1])):
         size = len(lines[idx]) + 1
@@ -1810,7 +1853,8 @@ class LlamaCppClient:
         """Learned speed (tokens/s) and the n_ctx currently assumed."""
         n_ctx = self._info()["n_ctx"]                 # first: it learns the model name used as profile key
         hw = self._hw()
-        return {"tps": hw.get("tps"), "prefill_tps": hw.get("prefill_tps"), "n_ctx": n_ctx}
+        return {"tps": hw.get("tps"), "prefill_tps": hw.get("prefill_tps"),
+                "floor": hw.get("floor"), "n_ctx": n_ctx}
 
     def working_budget(self, reserve: int = 512) -> int:
         """Prompt budget: context minus reserve, capped by the cognitive window.
@@ -1881,6 +1925,9 @@ class LlamaCppClient:
         per_msg = (real - content - tt) / max(1, len(msgs))
         if 1.0 <= per_msg <= 64.0:
             profile_update(self._hw_key(), overhead=per_msg, persist=self.persist_profile)
+            if content > 0:
+                if not getattr(self, "_probe_fill", False):
+                    profile_update(self._hw_key(), cpt=len(text.encode("ascii", "ignore")) / content, persist=self.persist_profile)
 
     def _get_tokenizer(self) -> Optional[Any]:
         """The server tokenizer, discovered lazily on local servers only (a cloud
@@ -1912,7 +1959,7 @@ class LlamaCppClient:
         text = "\n".join(_as_text(m.get("content")) for m in msgs)
         n = self._exact_content(text)
         if n is None:
-            n = estimate_tokens(text, detect_kind(text))
+            n = estimate_tokens(text, detect_kind(text), self._hw().get("cpt"))
         per_msg = self._hw().get("msg_overhead") or 8.0
         return n + int(per_msg * len(msgs)) + int(tools_tokens or 0)
 
@@ -1977,6 +2024,14 @@ class LlamaCppClient:
                 log.warning("cannot save the cognitive limit: %s", exc)
 
 
+    def _probe_gen(self) -> int:
+        """Generation the cognitive probe asks for, and therefore must reserve.
+
+        One source for the probe max_tokens and for the ceiling it may test:
+        as two literals they had drifted (32 reserved against 96 generated).
+        """
+        return 96
+
     def _cog_probe(self, target: int, n_ctx: int) -> Optional[bool]:
         """Needle-in-the-middle at ~``target`` prompt tokens.
 
@@ -1998,9 +2053,16 @@ class LlamaCppClient:
             return estimate_tokens(s, "text")
 
         self._prompt_tokens([{"role": "user", "content": "x"}])   # discover the tokenizer FIRST
-        half = max(1, (target - 48) // 2)
+        # The scaffold is real text: measure it, do not reserve a guessed 48.
+        scaffold = ("\n\nIl codice di verifica e' " + needle + ".\n\n",
+                    "\n\nQual e' il codice di verifica? Rispondi solo con le quattro cifre.")
+        half = max(1, (target - count("".join(scaffold))) // 2)
         reps = max(1, half // max(1, count(unit)))
-        for _ in range(4):
+        # Terminate on structure, not on a guessed iteration cap: stop when
+        # a reps value comes back (fixed point or cycle). Any tokenizer.
+        seen_reps = set()
+        while reps not in seen_reps:
+            seen_reps.add(reps)
             n = count(unit * reps)
             if n <= 0:
                 break
@@ -2010,13 +2072,16 @@ class LlamaCppClient:
             reps = new
         filler = unit * reps
         msgs = [{"role": "user", "content":
-                 filler + "\n\nIl codice di verifica e' " + needle + ".\n\n" + filler +
-                 "\n\nQual e' il codice di verifica? Rispondi solo con le quattro cifre."}]
+                 filler + scaffold[0] + filler +
+                 scaffold[1]}]
         ptoks = self._prompt_tokens(msgs)
-        if ptoks > int(n_ctx * CTX_MARGIN) - 32:
+        gen = self._probe_gen()
+        # Reserve exactly the generation we ask for: a second literal here
+        # drifted to 32 while max_tokens stayed 96, so the probe overflowed.
+        if ptoks > int(n_ctx * CTX_MARGIN) - gen:
             return None
-        c = _Call(msgs, temperature=0.0, max_tokens=96, thinking=False, continua=False, stream=False)
-        r = self._turn_once(c, msgs, 96, False, None, None, ptoks, None)
+        c = _Call(msgs, temperature=0.0, max_tokens=gen, thinking=False, continua=False, stream=False)
+        r = self._turn_once(c, msgs, gen, False, None, None, ptoks, None)
         answer = (r.text or "") + " " + (r.reasoning or "")
         log.info("cognitive probe: %d tokens, needle %s, answer %r", ptoks, needle, (r.text or "")[:40])
         return ptoks if needle in re.sub(r"[\s.,'\-]", "", answer) else False   # the size ACTUALLY tested, not the target
@@ -2032,7 +2097,7 @@ class LlamaCppClient:
         if stored:
             return stored
         n_ctx = int(n_ctx or self._info()["n_ctx"])
-        ceiling = int(n_ctx * CTX_MARGIN) - 96
+        ceiling = int(n_ctx * CTX_MARGIN) - self._probe_gen()
         steps = [t for t in self._COG_STEPS if t <= ceiling]
         if ceiling > 256 and (not steps or steps[-1] < ceiling * 0.85):
             steps.append(ceiling)
@@ -2065,6 +2130,69 @@ class LlamaCppClient:
                         " (the first probe failed)" if failed else "")
         return limit
 
+    def _filler(self, words: int) -> str:
+        """Random words: no KV cache can serve a prefix it has never seen."""
+        ab = "abcdefghijklmnopqrstuvwxyz"
+        n = max(1, words)
+        raw = os.urandom(4 * n)
+        return " ".join("".join(ab[raw[4 * i + j] % 26] for j in range(4))
+                        for i in range(n))
+
+    def _sized_prompt(self, target: int):
+        """Prompt sized by MEASURED tokens, fixed point on structure."""
+        q = "\n\nRispondi con la sola cifra 1."
+        w = max(1, target // 2)
+        seen = set()
+        while w not in seen:
+            seen.add(w)
+            msgs = [{"role": "user", "content": self._filler(w) + q}]
+            n = self._prompt_tokens(msgs)
+            if n <= 0:
+                break
+            new = max(1, int(w * target / n))
+            if new == w:
+                break
+            w = new
+        return msgs, self._prompt_tokens(msgs)
+
+    def _timing_probe_guarded(self, base: int):
+        """Run the timing probe without letting random filler teach cpt."""
+        self._probe_fill = True
+        try:
+            return self._timing_probe(base)
+        finally:
+            self._probe_fill = False
+
+    def _timing_probe(self, base: int):
+        """Identify prefill rate AND fixed per-call cost from two prompt sizes.
+
+        ttft = floor + P/rate has two unknowns: one call cannot separate them,
+        and deriving rate from that same call makes floor identically zero.
+        Two sizes solve the 2x2 system. max_tokens=1 keeps decode out of it.
+        Returns (rate, floor), or None when the sample is not usable.
+        """
+        n_ctx = int(self._info()["n_ctx"])
+        hi = min(max(64, int(base) // 8), int(n_ctx * CTX_MARGIN) - 1)
+        lo = max(16, hi // 3)
+        if hi <= lo:
+            return None
+        pts = []
+        for tgt in (lo, hi):
+            msgs, P = self._sized_prompt(tgt)
+            if P <= 0:
+                return None
+            c = _Call(msgs, temperature=0.0, max_tokens=1, thinking=False,
+                      continua=False, stream=False)
+            t0 = time.monotonic()
+            self._turn_once(c, msgs, 1, False, None, None, P, None)
+            pts.append((P, time.monotonic() - t0))
+        (p1, t1), (p2, t2) = pts
+        if p2 <= p1 or t2 <= t1:
+            return None
+        rate = (p2 - p1) / (t2 - t1)
+        floor = (t1 * p2 - t2 * p1) / (p2 - p1)
+        return (rate, floor) if rate > 0 and floor >= 0 else None
+
     def calibra(self) -> int:
         """Measure the cognitive window NOW (minutes on a phone). Never called implicitly.
 
@@ -2072,7 +2200,17 @@ class LlamaCppClient:
         is read from disk and ``chat_full`` shrinks bigger prompts to it (auto_reduce) instead
         of sending them. Set it by hand with ``cognitive_limit=`` or BOCCONCINI_COGNITIVE_LIMIT.
         """
-        return self._cognitive_limit(int(self._info()["n_ctx"]))
+        n_ctx = int(self._info()["n_ctx"])
+        limit = self._cognitive_limit(n_ctx)
+        if not (isinstance(self._hw().get("floor"), (int, float))
+                and self._hw().get("prefill_id")):
+            got = self._timing_probe_guarded(limit or n_ctx)
+            if got:
+                rate, floor = got
+                profile_update(self._hw_key(), prefill_tps=rate, floor=floor,
+                               persist=self.persist_profile, force=True, authoritative=True)
+                log.info("timing probe: prefill %.2f t/s, floor %.3f s", rate, floor)
+        return limit
 
     def _plan(self, c: _Call, n_ctx: int, ptoks: int) -> Dict[str, Any]:
         plan = plan_budget(n_ctx, ptoks, max_tokens=c.max_tokens, tps=self._hw().get("tps"),
@@ -2303,7 +2441,8 @@ class LlamaCppClient:
                 profile_update(self._hw_key(), tps=tps or None, prefill_tps=pf, persist=self.persist_profile)
             # No timings from this server (Kobold, Ollama): derive prefill from TTFT.
             # Pessimistic merge, because a KV-cache hit gives prompt_n with ttft ~ 0.
-            if pf is None and isinstance(prompt_n, int) and prompt_n >= 64 and ttft >= 0.5:
+            if (pf is None and isinstance(prompt_n, int) and prompt_n >= 64 and ttft >= 0.5
+                    and not self._hw().get("prefill_id")):
                 obs = prompt_n / ttft
                 r.meta["prefill_observed"] = round(obs, 2)
                 # A KV-cache hit reports the full prompt_n with a near-zero TTFT.
@@ -2316,6 +2455,14 @@ class LlamaCppClient:
                 if 0.05 <= obs <= max(30.0, gen_ref * 25.0):
                     profile_update(self._hw_key(), prefill_tps=obs, persist=self.persist_profile,
                                    pessimistic=True)
+            # beta0 invariant addend: fixed per-call cost, kept on disk so the
+            # batching equation is derived per hardware, never tuned on one.
+            _pf_ref = pf or self._hw().get("prefill_tps") or 0
+            if _pf_ref > 0 and isinstance(prompt_n, int) and prompt_n > 0:
+                _floor = ttft - prompt_n / _pf_ref
+                if _floor >= 0:      # a cache hit gives a negative cost: reject
+                    profile_update(self._hw_key(), floor=_floor,
+                                   persist=self.persist_profile)
         return r
     def _exchange(self, url: str, data: Dict[str, Any], c: _Call, ptoks: int, max_out: int,
                   on_partial: Optional[Callable[[str], None]]) -> ChatReply:
@@ -2490,11 +2637,22 @@ class LlamaCppClient:
         users = [m for m in msgs if m.get("role") == "user"]
         if not users:
             return msgs, "full"
-        cap = int(max(300, int(n_ctx * CTX_MARGIN * 0.25)) * 3.2)
+        sys_msgs = [m for m in msgs if m.get("role") == "system"]
+        # Budget from what is actually left, not a fraction of the window:
+        # usable minus the system turns we re-send, minus the generation we
+        # must leave room for, minus the continuation instruction.
+        room = (int(n_ctx * CTX_MARGIN) - self._prompt_tokens(sys_msgs)
+                - int(c.max_tokens or 0)
+                - self._prompt_tokens([{"role": "user", "content": self.continue_prompt}]))
+        cap = max(0, int(room * (self._hw().get("cpt") or _cpt("text"))))
         text = _as_text(users[-1].get("content"))
         if len(text) > cap:
-            text = text[: cap // 2] + "\n[...]\n" + text[-(cap // 2):]
-        return [m for m in msgs if m.get("role") == "system"] + [{"role": "user", "content": text}], "light"
+            mark = "\n[...]\n"
+            # Pay the marker inside the budget. Tail by explicit index:
+            # text[-0:] would return the WHOLE string, not an empty tail.
+            half = max(0, (cap - len(mark)) // 2)
+            text = text[:half] + mark + (text[len(text) - half:] if half else "")
+        return sys_msgs + [{"role": "user", "content": text}], "light"
 
     def _continue(self, c: _Call, msgs: List[Dict[str, Any]], first: ChatReply, n_ctx: int,
                   tools_tokens: int, meta: Dict[str, Any]) -> ChatReply:
@@ -2506,14 +2664,29 @@ class LlamaCppClient:
         base_msgs, mode = self._continuation_base(c, msgs, first, n_ctx)
         meta["continuation_context"] = mode
         while cur.finish_reason == "length" and turns < c.max_turns and tokens < c.max_total_tokens:
-            trimmed = _trim_tail(acc)
+            # Never drop more than one generation can rebuild: the budget
+            # we are about to ask for, in chars, not a guessed 240.
+            trimmed = _trim_tail(acc, int((c2.max_tokens or 0)
+                                          * (self._hw().get("cpt") or _cpt("text"))))
             base = self._prompt_tokens(base_msgs)
             room = usable - base
-            if room < 192:
+            # The turn must fit the instruction we send plus the generation
+            # we ask for. A guessed 192 let oversized max_tokens through.
+            need = (self._prompt_tokens([{"role": "user", "content": self.continue_prompt}])
+                    + int(c2.max_tokens or 0))
+            if room < need:
                 meta["continuation_stopped"] = "context"
                 break
-            tail_tokens = max(96, min(512, int(room * 0.15)))
-            tail = trimmed[-int(tail_tokens * _cpt("text")):]
+            # Overlap is a property of the text: the last complete sentence
+            # or line. Room is only a safety ceiling, not the size chooser.
+            end = len(trimmed)
+            k = max(trimmed.rfind("\n", 0, end - 1),
+                    trimmed.rfind(". ", 0, end - 2),
+                    trimmed.rfind("! ", 0, end - 2),
+                    trimmed.rfind("? ", 0, end - 2))
+            seg = trimmed[k + 1:] if k != -1 else trimmed
+            lim = int(max(0, room - need) * (self._hw().get("cpt") or _cpt("text")))
+            tail = seg[len(seg) - lim:] if lim < len(seg) else seg
             cont_msgs = list(base_msgs) + [{"role": "assistant", "content": tail},
                                       {"role": "user", "content": self.continue_prompt}]
             cptoks = self._prompt_tokens(cont_msgs)
@@ -2561,6 +2734,8 @@ class LlamaCppClient:
     def _ensure_action(self, c: _Call, msgs: List[Dict[str, Any]], reply: ChatReply, force_action: bool,
                        validator: Optional[Callable[[ChatReply], bool]], retries: int, n_ctx: int,
                        tools_tokens: int, meta: Dict[str, Any]) -> ChatReply:
+        if meta.get("rami_stopped"):
+            return reply   # a deliberate final answer: do not nudge back to tools
         names = [t.get("function", {}).get("name") for t in (c.tools or []) if isinstance(t, dict)]
         names = [n for n in names if n]
         if names and not reply.tool_calls:
@@ -2627,15 +2802,27 @@ class LlamaCppClient:
 
     def _reduce_text(self, text: str, question: str, target: int) -> str:
         original = text
+        text = _dedup_sentences(text)
         use_llm = self.auto_reduce_mode != "local"
         for _round in range(3):
             if estimate_tokens(text) <= target:
                 return text
-            piece_tok = max(100, min(1200, target // 2))
-            pieces = [p.text for p in split_text(text, "text", max_tokens=piece_tok, max_chars=int(piece_tok * 3.2),
-                                                 min_chars=100, overlap=0)]
-            per = max(40, target // max(1, len(pieces)))
-            llm = use_llm and len(pieces) <= self.reduce_llm_max_pieces and per >= 60
+            _c = self._hw().get("cpt") or _cpt("text")
+            piece_tok = max(1, target // 2)   # at least two pieces; floor 1 is a guard, not a tuned size
+            pieces = [p.text for p in split_text(text, "text", max_tokens=piece_tok, max_chars=int(piece_tok * _c),
+                                                 min_chars=max(10, int(piece_tok * _c * 0.2)), overlap=0)]
+            per = target // max(1, len(pieces))
+            if per < 1:
+                # Too many pieces for the budget: select globally, not confetti.
+                text = extract_local(text, question, target, _c)
+                if not text:
+                    keep = int(max(1, target) * _c)
+                    return original[: keep // 2] + "\n[...]\n" + original[-(keep // 2):]
+                if estimate_tokens(text) > target:
+                    keep = int(max(1, target) * _c)
+                    text = text[: keep // 2] + "\n[...]\n" + text[-(keep // 2):]
+                return text
+            llm = use_llm and len(pieces) <= self.reduce_llm_max_pieces and per >= 15
             outs: List[str] = []
             for p in pieces:
                 r: Optional[str] = None
@@ -2646,26 +2833,68 @@ class LlamaCppClient:
                         log.warning("model extraction failed (%s): switching to local extraction", exc)
                         llm = use_llm = False
                 if r is None:
-                    r = extract_local(p, question, per)
+                    r = extract_local(p, question, per, _c)
                 if r:
                     outs.append(r)
             text = "\n".join(outs)
             if not text:
-                keep = max(200, int(target * 3.2))
+                keep = int(max(1, target) * _c)
                 log.warning("reduction produced nothing: keeping head and tail of the original")
                 return original[: keep // 2] + "\n[...]\n" + original[-(keep // 2):]
         if estimate_tokens(text) > target:
-            keep = int(target * 3.2)
+            keep = int(max(1, target) * _c)
             text = text[: keep // 2] + "\n[...]\n" + text[-(keep // 2):]
         return text
 
-    def _drop_old_history(self, msgs: List[Dict[str, Any]], budget: int, meta: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def _declare_ramo(self, c) -> bool:
+        """Declare leggi_ramo once, by name. True if it was added.
+
+        Single owner of the request schema: whoever needs the tool asks here,
+        so the marker and the declaration can never disagree.
+        """
+        from .memory import _LEGGI_RAMO
+        names = {(t.get("name") or (t.get("function") or {}).get("name"))
+                 for t in (c.tools or []) if isinstance(t, dict)}
+        if "leggi_ramo" in names:
+            return False
+        c.tools = list(c.tools or []) + [_LEGGI_RAMO]
+        return True
+
+    def _drop_old_history(self, msgs: List[Dict[str, Any]], budget: int, meta: Dict[str, Any], tools_schema=None) -> List[Dict[str, Any]]:
         """Drop the OLDEST non-system messages until the conversation fits ``budget`` tokens.
 
         The last message and all tool results are never dropped. Cheaper than summarising (nothing is invented), and safe for agentic loops (prevents tool data amnesia).
         """
         cost = self._prompt_tokens
         out = list(msgs)
+        if cost(out) <= budget:
+            return out
+        # Bifurcation first: one marker instead of N stubs; schema comes from the caller
+        from .rami import ensure_store, collapse_history
+        from .memory import _LEGGI_RAMO
+        ensure_store(self)
+        result = collapse_history(out, self._store, tools_schema, cost=cost)
+        # If collapse failed because leggi_ramo was missing, inject it and retry
+        if result is None and tools_schema is None:
+            candidates = [i for i, m in enumerate(out[:-1])
+                         if m.get("role") not in ("system", "tool") and not m.get("tool_calls")
+                         and not m.get("pin") and not m.get("_stub")]
+            if candidates:
+                tools_schema = [_LEGGI_RAMO]
+                result = collapse_history(out, self._store, tools_schema, cost=cost)
+                if result is not None:
+                    # c.tools is not reachable from here: record the need and let
+                    # _run, which owns the request, declare it before generating.
+                    meta["leggi_ramo_needed"] = True
+        if result is not None:
+            out, bid_int, bid_idx, collapsed = result
+            meta["history_collapsed"] = collapsed
+            meta["history_branch"] = bid_int
+            meta["history_index"] = bid_idx
+            log.warning("collapsed %d messages into one marker (branches: %s, %s)", collapsed, bid_int, bid_idx)
+            if cost(out) <= budget:
+                return out
+        # Fallback continues from the collapsed list: work already done is kept
         dropped = 0
         while cost(out) > budget:
             # Skip system, tool results, and the last message (the request)
@@ -2673,7 +2902,7 @@ class LlamaCppClient:
                          if m.get("role") not in ("system", "tool") and not m.get("_stub") and not m.get("tool_calls")), None)
             if first is None:
                 break
-            from .rami import archive_message; out[first] = archive_message(out[first], self, "hist%d" % first)
+            from .rami import archive_message; out[first] = archive_message(out[first], self, "hist%d" % first, tools_schema=tools_schema)
             dropped += 1
         if dropped:
             meta["history_dropped"] = meta["history_archived"] = dropped
@@ -2684,31 +2913,34 @@ class LlamaCppClient:
         """Sposta su disco i contenuti oltre soglia. NON cancella messaggi."""
         if not self.spill or self._prompt_tokens(msgs) <= budget:
             return msgs
-        from .rami import Spill, spill_messaggi
-        if self._store is None:
-            default_spill = self.spill_dir or os.path.expanduser("~/.cache/bocconcini/spill")
-            os.makedirs(default_spill, exist_ok=True)
-            self._store = Spill(default_spill)
-        out = spill_messaggi(msgs, self._store, soglia_caratteri=max(200, int(budget * 0.32)))
+        from .rami import ensure_store, spill_messaggi
+        ensure_store(self)
+        out = spill_messaggi(msgs, self._store, budget_cognitivo_chars=max(1, int(budget * min(self._hw().get("cpt") or _cpt("json"), _cpt("json")))))
         rami = [m["ramo"] for m in out if m.get("ramo")]
         if rami:
             meta["rami"] = rami
         return out
 
     def _reduce_messages(self, msgs: List[Dict[str, Any]], budget: int, question: Optional[str],
-                         meta: Dict[str, Any]) -> List[Dict[str, Any]]:
+                         meta: Dict[str, Any], tools_schema=None) -> List[Dict[str, Any]]:
         msgs = self._spill_if_needed(msgs, budget, meta)
-        msgs = self._drop_old_history(msgs, budget, meta)
+        msgs = self._drop_old_history(msgs, budget, meta, tools_schema=tools_schema)
         # The LAST message is the REQUEST, not data. Compressing it turns a
         # question into a mutilated fragment, and the model then answers about
         # the cut instead of about what was asked. Only a document pipeline
         # (which passes reduce_question) may reduce it.
         last = len(msgs) - 1
+        fused = False
         if len(msgs) == 1:
             idxs = [i for i, m in enumerate(msgs) if m.get("role") not in ("system", "tool")]
         else:
             idxs = [i for i, m in enumerate(msgs)
                     if m.get("role") not in ("system", "tool") and (question or i != last)]
+        # A fused request+data message is not a request: refusing means no
+        # answer at all. Reduce the body only, keep the head verbatim.
+        if not idxs and msgs and msgs[last].get("role") not in ("system", "tool"):
+            if self._prompt_tokens([msgs[last]]) > budget:
+                idxs, fused = [last], True
         if not idxs:
             meta["reduce_skipped"] = "only the request would be reducible"
             log.warning("nothing to reduce except the request: refusing to mangle it")
@@ -2718,15 +2950,27 @@ class LlamaCppClient:
         big = max(idxs, key=lambda i: len(_as_text(msgs[i].get("content"))))
         text = _as_text(msgs[big].get("content"))
         others = self._prompt_tokens([m for i, m in enumerate(msgs) if i != big])
-        target = max(200, budget - others)
-        if question:
+        target = max(1, budget - others)
+        fallback_q = text[-600:]
+        if fused:
+            head, _sep, body = text.partition("\n\n")
+            core, tail = (body or text), "\n\n[REQUEST]\n" + head
+        elif question:
             core, tail = text, "\n\nRequest: " + question
         elif len(text) > 2000:
-            core, tail = text[:-600], "\n\n[REQUEST]\n" + text[-600:]      # instructions usually sit at the end
+            # No explicit request: keep both ends; do not guess which one is the request.
+            head_p, sep, _ = text.partition("\n\n")
+            if sep and head_p:
+                tail = "\n\n[REQUEST]\n" + head_p + "\n\n[REQUEST]\n" + text[-600:]
+                fallback_q = head_p + "\n" + text[-600:]
+            else:
+                tail = "\n\n[REQUEST]\n" + text[-600:]
+                fallback_q = text[-600:]
+            core = text[:-600]
         else:
             core, tail = text, ""
-        q = question or text[-600:]
-        reduced = self._reduce_text(core, q, max(100, target - estimate_tokens(tail)))
+        q = head if fused else (question or fallback_q)
+        reduced = self._reduce_text(core, q, max(1, target - estimate_tokens(tail)))
         log.warning("prompt reduced: ~%d -> ~%d tokens", estimate_tokens(text), estimate_tokens(reduced + tail))
         meta["reduced"] = True
         out = [dict(m) for m in msgs]
@@ -2803,6 +3047,10 @@ class LlamaCppClient:
         c = _Call(msgs, temperature, tools, tool_choice, max_tokens, max_total_tokens, max_turns, thinking,
                   bool(strip_thinking), extra, timeout, bool(stream), on_partial, cont,
                   continuation_context)
+
+        # Spilling can create branches: declare the reader, one dedup by name.
+        if getattr(self, "spill", False):
+            self._declare_ramo(c)
         with lavoro_atomico(self.base_url, blocca_altri=blocca_altri, timeout_attesa=timeout_attesa):
             reply = self._run(c, force_action, action_validator, act_retries, auto_reduce, reduce_question)
         self._spill(reply)
@@ -2829,24 +3077,42 @@ class LlamaCppClient:
         msgs = c.msgs
         ptoks = self._prompt_tokens(msgs, tools_tokens)
         plan = self._plan(c, n_ctx, ptoks)
-        want = min(256, c.max_tokens or 256)
+        # Room for the answer the plan will actually ask for. Not fitting at
+        # all is tight regardless of the answer size.
+        want = int(plan.get("max_out") or c.max_tokens or 0)
+        tight = (not plan["fits"]) or plan["free"] < want
         reduce_on = self.auto_reduce if auto_reduce is None else bool(auto_reduce)
-        if plan["free"] < want and reduce_on:
-            reserve = min(max(c.max_tokens or 1024, 512), plan["usable"] // 2)
-            msgs = self._reduce_messages(msgs, plan["usable"] - reserve - tools_tokens, reduce_question, meta)
+        # Inject leggi_ramo if reduction will collapse history
+        if reduce_on and tight:
+            from .memory import _LEGGI_RAMO
+            tool_names = {(t.get("name") or (t.get("function") or {}).get("name")) for t in (c.tools or []) if isinstance(t, dict)}
+            if "leggi_ramo" not in tool_names:
+                candidates = [i for i, m in enumerate(msgs[:-1])
+                              if m.get("role") not in ("system", "tool") and not m.get("tool_calls")
+                              and not m.get("pin") and not m.get("_stub")]
+                if candidates and self._declare_ramo(c):
+                    tools_tokens = estimate_tokens(json.dumps(c.tools, ensure_ascii=False), "json")
+                    meta["leggi_ramo_injected"] = True
+        if tight and reduce_on:
+            reserve = min(int(c.max_tokens or plan.get("max_out") or 0), plan["usable"])
+            msgs = self._reduce_messages(msgs, plan["usable"] - reserve - tools_tokens, reduce_question, meta, tools_schema=c.tools)
             plan = self._plan(c, n_ctx, self._prompt_tokens(msgs, tools_tokens))
+            if meta.pop("leggi_ramo_needed", False) and self._declare_ramo(c):
+                tools_tokens = estimate_tokens(json.dumps(c.tools, ensure_ascii=False), "json")
+                meta["leggi_ramo_injected"] = True
+                plan = self._plan(c, n_ctx, self._prompt_tokens(msgs, tools_tokens))
         # The nominal window is not always the usable one: a small model can hold every token
         # and still lose the thread. A limit that was measured (calibra()) or set by hand is
         # applied here; it is never measured implicitly, so a request never waits for a test.
         cog_raw = 0 if os.environ.get("BOCCONCINI_NO_COGNITIVE") == "1" else (self._cog_stored() or 0)
-        cog = max(1, cog_raw - 4) if cog_raw else 0  # 4-token rounding slack: calibra() stores only PASSED probes
+        cog = cog_raw   # the measured limit IS the limit: calibra() stores only PASSED probes
         if cog:
             meta["cognitive_limit"] = cog
             meta["cognitive_limit_raw"] = cog_raw
             now = plan["usable"] - plan["free"]
             if now > cog:
                 if reduce_on:
-                    msgs = self._reduce_messages(msgs, cog - tools_tokens, reduce_question, meta)
+                    msgs = self._reduce_messages(msgs, cog - tools_tokens, reduce_question, meta, tools_schema=c.tools)
                     plan = self._plan(c, n_ctx, self._prompt_tokens(msgs, tools_tokens))
                     now = plan["usable"] - plan["free"]
                 if now > cog_raw:
@@ -2864,6 +3130,7 @@ class LlamaCppClient:
         acting = force_action and bool(c.tools) and msgs[-1].get("role") != "tool"
         tool_choice = c.tool_choice or ("required" if acting else None)
         reply = self._generate(c, msgs, n_ctx, tools_tokens, tool_choice, meta)
+        reply = _rami_giro(self, c, msgs, reply, n_ctx, tools_tokens, meta)
         reply = self._ensure_action(c, msgs, reply, force_action, validator, act_retries, n_ctx, tools_tokens, meta)
         t = reply.text
         if t[:len(_ACTION_PREFIX)].lower() == _ACTION_PREFIX.lower():
@@ -3038,5 +3305,206 @@ def invia_adattivo(testo_completo: str, prompt_base: str, base_url: str = DEFAUL
 # -- Public API bridge for document memory management --
 from .memory import (
     ask_stepwise, DocTree, DocNode, TreeError,
-    trova_fatti, prepara_albero_ricco, calibra_navigazione
+    trova_fatti, prepara_albero_ricco, calibra_navigazione, _LEGGI_RAMO
 )
+
+
+def _call_scalar(v: str) -> Any:
+    """Convert one text argument to a JSON scalar; unknown forms stay strings."""
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in (chr(34), chr(39)):
+        return v[1:-1]
+    if v.lower() in ("true", "false"):
+        return v.lower() == "true"
+    if v.lower() in ("null", "none"):
+        return None
+    for cast in (int, float):
+        try:
+            return cast(v)
+        except ValueError:
+            pass
+    return v
+
+
+def _call_args(inner: str) -> Dict[str, Any]:
+    """Parse text arguments: JSON object or key=value pairs; bare values go to _pos."""
+    s = (inner or "").strip()
+    if not s:
+        return {}
+    if s[0] == "{":
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            return {}
+        return obj if isinstance(obj, dict) else {}
+    out: Dict[str, Any] = {}
+    pos: List[Any] = []
+    for part in _split_args(s):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" in part:
+            k, val = part.split("=", 1)
+            out[k.strip()] = _call_scalar(val)
+        else:
+            pos.append(_call_scalar(part))
+    if pos:
+        out["_pos"] = pos
+    return out
+
+
+def _rami_final(client, c, msgs, n_ctx, meta, why, pages, prose=""):
+    """Reading stopped: inform the model and let IT answer. Never answer for it.
+
+    Tools go off, so the schema leaves the prompt and the room it occupied
+    becomes the room for the answer. No placeholder is returned as text.
+    """
+    meta["rami_stopped"] = why
+    if prose:
+        msgs.append({"role": "assistant", "content": prose})
+    msgs.append({"role": "user", "content":
+                 "[branch reading stopped: %s; %d pages delivered. They are above. "
+                 "Answer now from what you have, without tools. If it is not enough, "
+                 "say what is missing.]" % (why, pages)})
+    c2 = replace(c, tools=None, tool_choice=None)
+    ref = int(meta.get("cognitive_limit") or 0) or int(n_ctx * CTX_MARGIN)
+    avail = ref - client._prompt_tokens(msgs, 0)
+    if avail < 1:
+        raise ModelError("no room for the final answer after %d pages (%s)" % (pages, why),
+                         kind="context_overflow")
+    c2 = replace(c2, max_tokens=min(int(c.max_tokens or avail), avail))
+    return client._generate(c2, msgs, n_ctx, 0, None, meta)
+
+
+def _rami_giro(client, c, msgs, reply, n_ctx, tools_tokens, meta):
+    """Serve leggi_ramo pages inside the client; the caller never sees the call."""
+    from .rami import read_branch_page, ensure_store
+    seen = set()
+    delivered = 0
+    digests = {}
+    import hashlib
+    def _strip_native(rep):
+        # Drop leggi_ramo from the native channel so it never leaks to the caller
+        if rep.tool_calls:
+            kept = [tc for tc in rep.tool_calls
+                    if (tc.get("function") or {}).get("name") != "leggi_ramo"]
+            rep.tool_calls = kept or None
+    def _close_pending(calls, served, why):
+        # Every declared tool_call_id gets a reply, even when we stop early.
+        for tc in calls:
+            if tc.get("id") not in served:
+                msgs.append({"role": "tool", "tool_call_id": tc.get("id") or "",
+                             "content": "[leggi_ramo not served: %s]" % why})
+    while True:
+        # Intercept leggi_ramo from BOTH channels: text and native tool_calls
+        calls_text, rest = parse_tool_calls_from_text(reply.text, ["leggi_ramo"], True)
+        calls_native = []
+        other_calls = []
+        if reply.tool_calls:
+            for tc in reply.tool_calls:
+                fn = tc.get("function") or {}
+                if fn.get("name") == "leggi_ramo":
+                    calls_native.append(tc)
+                else:
+                    other_calls.append(tc)
+
+        # Merge both sources
+        calls = calls_text + calls_native
+        if not calls:
+            return reply
+        if other_calls:
+            # Mixed turn: msgs here is local to chat_full and never returned.
+            # Serving leggi_ramo would read the page and then drop it, because
+            # we would return before _generate. Hand the whole turn over.
+            return reply
+        if getattr(client, "_store", None) is None:
+            ensure_store(client)      # a branch was asked: the store must exist
+        ptoks = client._prompt_tokens(msgs, tools_tokens)
+        ref = int(meta.get("cognitive_limit") or 0) or int(n_ctx * CTX_MARGIN)
+        room = ref - ptoks - int(c.max_tokens or 0)
+        if room < 1:
+            meta["rami_stopped"] = "budget"
+            return _rami_final(client, c, msgs, n_ctx, meta, "budget", delivered, rest)
+        cap = max(1, int(room * min(client._hw().get("cpt") or _cpt("json"), _cpt("json"))))
+        # Normalize ids ONCE so assistant tool_calls and tool replies match
+        calls = [dict(call, id=call.get("id") or ("call_%d" % i)) for i, call in enumerate(calls)]
+        # Declare EVERY call the model made: a declared id without a tool
+        # reply breaks the pair, an undeclared call is a silent loss.
+        msgs.append({"role": "assistant", "content": reply.text,
+                     "tool_calls": calls + other_calls})
+        served = set()
+        for call in calls:
+            fn = call.get("function") or {}
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except ValueError:
+                args = {}
+            bid = str(args.get("id") or (args.get("_pos") or [""])[0])
+            try:
+                key = (bid, int(args.get("offset") or 0))
+            except ValueError:
+                _close_pending(calls, served, "bad_call")
+                _strip_native(reply)
+                raise ModelError("invalid offset in leggi_ramo call: %r" % args.get("offset"), reply=reply, kind="bad_call")
+            if key in seen:
+                meta["rami_stopped"] = "repeat"
+                _close_pending(calls, served, "repeat")
+                return _rami_final(client, c, msgs, n_ctx, meta, "repeat", delivered)
+            seen.add(key)
+            pg = None
+            try:
+                pg = read_branch_page(client._store, bid, args, cap)
+                body = pg["content"]
+                # Rolling hash of served pages (Python side, zero token cost)
+                # Comparable with the file: the branch digest, not the pages
+                # in serving order (order, gaps and overlaps all changed it).
+                if bid not in digests:
+                    digests[bid] = hashlib.sha256(client._store.get(bid).encode("utf-8")).hexdigest()
+                    meta.setdefault("rami_sha256", {})[bid] = digests[bid]
+                # What the model actually saw, in file coordinates, merged:
+                # overlaps and out-of-order reads must not look like gaps.
+                end = pg["next"] if pg["next"] is not None else pg["total"]
+                cov = meta.setdefault("rami_covered", {}).setdefault(bid, [])
+                cov.append([end - len(pg["page"]), end])
+                merged = []
+                for lo, hi in sorted(cov):
+                    if merged and lo <= merged[-1][1]:
+                        merged[-1][1] = max(merged[-1][1], hi)
+                    else:
+                        merged.append([lo, hi])
+                meta["rami_covered"][bid] = merged
+                meta.setdefault("rami_complete", {})[bid] = (
+                    len(merged) == 1 and merged[0][0] == 0 and merged[0][1] >= pg["total"])
+            except Exception as exc:
+                body = "[error reading branch: %s]" % exc
+            if pg is not None and not pg["page"]:
+                meta["rami_stopped"] = "eof"
+                _close_pending(calls, served, "eof")
+                return _rami_final(client, c, msgs, n_ctx, meta, "eof", delivered)
+            msgs.append({"role": "tool", "tool_call_id": call.get("id") or "", "content": body})
+            served.add(call.get("id"))
+            delivered += 1
+        meta["rami_pages"] = delivered
+        reply = client._generate(c, msgs, n_ctx, tools_tokens, None, meta)
+
+
+def _split_args(s: str) -> List[str]:
+    """Split on commas outside quotes; commas inside quoted values are kept."""
+    out: List[str] = []
+    buf: List[str] = []
+    quote = ""
+    for ch in s:
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = ""
+        elif ch in (chr(34), chr(39)):
+            quote = ch
+            buf.append(ch)
+        elif ch == ",":
+            out.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    out.append("".join(buf))
+    return out

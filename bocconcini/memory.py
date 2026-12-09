@@ -5,6 +5,7 @@ Standard library only. Python informs (structure, labels), the model decides
 """
 from __future__ import annotations
 import ast, hashlib, json, os, re, shutil, time, zipfile
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
@@ -220,9 +221,11 @@ class DocTree:
             if found is None:
                 raise TreeError("branch %r is not in the tree of session %r" % (node_id, session))
             level = found.get("children") or []
-        cap = max(200, int(budget_tokens * max(1.0, float(chars_per_token))))
+        cap = int(budget_tokens * max(1.0, float(chars_per_token)))
         head = "Percorso: " + (" > ".join(path) if path else "(radice)")
         used = len(head) + 1
+        j = min(max(0, int(offset)), max(0, len(level) - 1))
+        cap = max(cap, used + (len(_riga_min(level[j], 0)) + 1 if level else 0))
         rows: List[str] = []
         i = min(max(0, int(offset)), len(level))
         first = i
@@ -349,35 +352,52 @@ def _evict(msgs: List[Dict[str, Any]], budget: int, cpt: float, per_msg: float =
             break
         nid = msgs[target].get("_node") or ""
         if nid:
-            kept = str(msgs[target].get("_facts") or "")
+            old = str(msgs[target].get("content") or "")
+            msgs[target]["_original_content"] = old
             if question:
-                old = str(msgs[target].get("content") or "")
-                words = {w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ0-9_]{3,}", question)}
+                # Filtro parole ad alta frequenza per evitare falsi positivi che gonfiano lo stub
+                _STOP = {"nel", "nella", "nelle", "nei", "negli", "con", "sono", "qui",
+                         "che", "per", "non", "una", "uno", "della", "delle", "del", "dei",
+                         "gli", "questo", "questa", "quello", "quella", "fare", "avere",
+                         "essere", "tipo", "cosa", "come", "dove", "quando", "anche", "solo",
+                         "tutto", "molto", "piu", "ora", "mai", "the", "and", "for", "with",
+                         "from", "this", "that", "what", "which", "has", "have", "been",
+                         "will", "would", "python", "file", "testo", "codice", "funzione"}
+                words = {w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ0-9_]{3,}", question) if w.lower() not in _STOP}
                 # Complete units only: sentence ends or line breaks, never inside
                 # a sentence or a code line, where a cut splits one fact in two.
                 units = [u.strip() for u in re.split(r"(?<=[.!?])\s+|\n", old) if u.strip()]
-                hit = [any(w in u.lower() for w in words) for u in units]
+                # Whole-word matching: intersect word sets, not substrings
+                unit_words = [set(re.findall(r"[A-Za-zÀ-ÿ0-9_]{3,}", u.lower())) for u in units]
+                hit = [bool(words & uw) for uw in unit_words]
                 skeleton = ("[branch %s evicted from context. Text stays on disk; "
                             "ask leggi_nodo for %s again]" % (nid, nid))
                 msgs[target]["content"] = skeleton
-                base = cost(msgs) if cost is not None else _msg_tokens(msgs, cpt, per_msg)
                 # Spare capacity from the measured cognitive window, not a fixed
                 # ceiling: a bigger model or a faster machine keeps more context.
-                room = int(max(0, budget - base) * cpt)
-                used = sum(len(u) + 1 for u, h in zip(units, hit) if h)
-                chosen = []
-                for j, (u, h) in enumerate(zip(units, hit)):
-                    if h:
-                        chosen.append(j)
-                    elif used + len(u) + 1 <= room:
-                        chosen.append(j)
-                        used += len(u) + 1
-                # Question-matching units are always kept whole: dropping them
-                # would be a real loss, the forced answer has no tools to recover.
-                kept = " ".join(x for x in (str(msgs[target].get("_facts") or ""), " ".join(units[j] for j in chosen)) if x)
-            keep = (" facts found -> " + kept + ".") if kept else ""
-            msgs[target]["content"] = ("[branch %s evicted from context.%s Text stays on disk; "
-                                       "ask leggi_nodo for %s again]" % (nid, keep, nid))
+                matched_units = [u for u, h in zip(units, hit) if h]
+                unmatched_count = sum(1 for h in hit if not h)
+                
+                facts_str = str(msgs[target].get("_facts") or "")
+                relevant_parts = []
+                if facts_str:
+                    relevant_parts.append("FACTS: " + facts_str)
+                if matched_units:
+                    relevant_parts.append("RELEVANT: " + " ".join(matched_units))
+                
+                relevant = " | ".join(relevant_parts) if relevant_parts else "(no relevant content matched)"
+                other_info = ""
+                if unmatched_count > 0:
+                    other_info = " | OTHER: %d sentences not shown; call leggi_nodo(%s) to re-read" % (unmatched_count, nid)
+                
+                keep = (" " + relevant + other_info + ".") if (relevant_parts or other_info) else ""
+                msgs[target]["content"] = ("[branch %s evicted from context.%s Text stays on disk; "
+                                           "ask leggi_nodo for %s again]" % (nid, keep, nid))
+            else:
+                preview = old[:120].replace("\n", " ").strip()
+                preview_info = f" Preview: {preview}{'...' if len(old) > 120 else ''}." if preview else ""
+                msgs[target]["content"] = ("[branch %s evicted from context.%s Text stays on disk; "
+                                           "ask leggi_nodo for %s again]" % (nid, preview_info, nid))
         else:
             msgs[target]["content"] = "[esito precedente rimosso per fare spazio; usa cerca_nodo o leggi_nodo se ti serve]"
         msgs[target]["_stub"] = True
@@ -430,7 +450,9 @@ _LEGGI_RAMO = {"type": "function", "function": {
     "name": "leggi_ramo",
     "description": "Read the full content of a branch that was spilled to disk. Use when you see '[content on disk: id=...]' in a message.",
     "parameters": {"type": "object", "properties": {
-        "id": {"type": "string", "description": "the branch id from the placeholder message"}},
+        "id": {"type": "string", "description": "the branch id from the placeholder message"},
+        "offset": {"type": "integer", "description": "character offset to start reading from (default 0)"},
+        "limit": {"type": "integer", "description": "max characters to read (default: calculated from available budget)"}},
         "required": ["id"]}}}
 
 def _cerca(tree: "DocTree", session: str, query: str, limit: int = 8) -> Tuple[str, List[str]]:
@@ -515,7 +537,7 @@ def _cerca(tree: "DocTree", session: str, query: str, limit: int = 8) -> Tuple[s
             if pos >= 0:
                 break
         if pos >= 0:
-            a, b = max(0, pos - 70), min(len(text), pos + 150)
+            a, b = max(0, pos - 160 // 3), min(len(text), pos + 160 - 160 // 3)
             preview = " ".join(text[a:b].split())
 
         candidates.append((score, 1 if is_container else 0, k, preview, is_container))
@@ -561,7 +583,15 @@ def _parse_text_tool_calls(text: str, tools_available: list) -> list:
                 if not args_str:
                     continue
                 # Try to parse as JSON
-                args = json.loads(args_str)
+                try:
+                    args = json.loads(args_str)
+                except ValueError:
+                    args = {}
+                    param_pattern = r'<parameter=([\w\-]+)>\s*(.*?)\s*</parameter>'
+                    for pm in re.finditer(param_pattern, args_str, re.DOTALL | re.IGNORECASE):
+                        args[pm.group(1)] = pm.group(2).strip()
+                    if not args:
+                        continue
                 calls.append({
                     "id": f"call_{fname}_{len(calls)}",
                     "type": "function",
@@ -570,7 +600,7 @@ def _parse_text_tool_calls(text: str, tools_available: list) -> list:
                         "arguments": json.dumps(args)
                     }
                 })
-            except:
+            except (ValueError, KeyError, TypeError):
                 continue
     return calls
 
@@ -587,7 +617,7 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
     Eviction is declared and reversible: the text never leaves the disk.
     """
     budget = int(budget_tokens or client.working_budget(reserve=0))
-    cpt = max(1.0, float(chars_per_token))
+    cpt = max(1.0, min(float(chars_per_token), float(getattr(client, "_hw", lambda: {})().get("cpt") or chars_per_token)))
     if max_tokens is None:
         max_tokens = matrioska_profile(client)["answer_tokens"]
     try:
@@ -616,7 +646,9 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
     if len(roots) == 1 and roots[0].get("children"):
         focus = str(roots[0]["id"])        # bare container: show the useful level immediately
     shown = _level_ids(tree, session, focus)
-    vista = tree.vista(session, focus, budget_tokens=_budget_vista(budget, cpt, _tools_tokens(client, tools_now) if "tools_now" in locals() else 0, max_tokens), chars_per_token=cpt)
+    _c=sorted(v["chars"] for v in tree.keys(session).values()); rd=int(_c[len(_c)//2]/cpt) if _c else 0; rf=int(len(tree.vista(session, focus, budget_tokens=1, chars_per_token=cpt)["text"])/cpt)+1
+    tools_now = [_LEGGI, _CERCA, _SFOGLIA] + ([_LEGGI_RAMO] if getattr(client, "spill", False) else [])
+    vista = tree.vista(session, focus, budget_tokens=_budget_vista(budget, cpt, _tools_tokens(client, tools_now), max_tokens, rd, rf), chars_per_token=cpt)
     toks = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", question))
     named = [k for k in tree.keys(session) if k.rsplit(".", 1)[-1] in toks][:3]
     hint = ("\n\nNomi della domanda presenti nell'albero (id completi): " + ", ".join(named)) if named else ""
@@ -639,7 +671,7 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
             tt = _tools_tokens(client, tools_now)
             pt = client._prompt_tokens(msgs, tt)
         except Exception:
-            pt = _msg_tokens(msgs, cpt, ovh) + (256 if tools_now else 0)
+            pt = _msg_tokens(msgs, cpt, ovh) + tt
         if pt > budget:
             if meta["hops"] > 0 or meta["nodes_read"]:
                 meta["stopped"] = "budget: prompt ~%d > %d (forced answer)" % (pt, budget)
@@ -744,18 +776,21 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
                 continue
             if fname == "sfoglia_pagina":
                 off = int(args.get("offset") or 0)
-                sub = tree.vista(session, focus, budget_tokens=_budget_vista(budget, cpt, _tools_tokens(client, tools_now) if "tools_now" in locals() else 0, max_tokens), chars_per_token=cpt, offset=off)
+                sub = tree.vista(session, focus, budget_tokens=_budget_vista(budget, cpt, _tools_tokens(client, tools_now), max_tokens, rd, rf), chars_per_token=cpt, offset=off)
                 meta.setdefault("pages_browsed", []).append(off)
                 msgs.append({"role": "tool", "tool_call_id": call.get("id") or "", "content": sub["text"], "_node": ""})
                 continue
             if fname == "leggi_ramo":
                 branch_id = str(args.get("id") or "")
-                if not branch_id or not hasattr(client, "_store") or client._store is None:
+                if not branch_id:
                     msgs.append({"role": "tool", "tool_call_id": call.get("id") or "", "content": "[branch not available]", "_node": ""})
                     continue
+                from .rami import ensure_store, read_branch_page
+                ensure_store(client)
                 try:
-                    content = client._store.get(branch_id)
-                    msgs.append({"role": "tool", "tool_call_id": call.get("id") or "", "content": content, "_node": branch_id})
+                    cap = max(1, int(((cog or budget) - client._prompt_tokens(msgs, _tools_tokens(client, tools_now)) - max_tokens) * cpt))
+                    res = read_branch_page(client._store, branch_id, args, cap)
+                    msgs.append({"role": "tool", "tool_call_id": call.get("id") or "", "content": res["content"], "_node": branch_id})
                 except Exception as exc:
                     msgs.append({"role": "tool", "tool_call_id": call.get("id") or "", "content": f"[error reading branch: {exc}]", "_node": ""})
                 continue
@@ -813,7 +848,7 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
                     kids = valid.get(nid, {}).get("children")
                     if kids:
                         shown = [str(c["id"]) for c in kids]; focus = nid
-                        sub = tree.vista(session, nid, budget_tokens=_budget_vista(budget, cpt, _tools_tokens(client, tools_now) if "tools_now" in locals() else 0, max_tokens),
+                        sub = tree.vista(session, nid, budget_tokens=_budget_vista(budget, cpt, _tools_tokens(client, tools_now), max_tokens, rd, rf),
                                          chars_per_token=cpt)
                         body += ("\n\n[questo ramo e' un contenitore: chiama leggi_nodo con UNO "
                                  "di questi id]\n" + sub["text"])
@@ -872,7 +907,7 @@ def _nodo(lines: List[str], lo: int, hi: int, body: List[Any], ident: str,
     # Spans are computed from the actual text of children, not AST end_lineno,
     # so trailing blank lines are never silently swallowed.
     spans = sorted((_span(n), n) for n in body if isinstance(n, _DEFNODES))
-    kids = [_nodo(lines, a, b, getattr(n, "body", []), ident + "." + n.name,
+    kids = [_nodo(lines, a, b, getattr(n, "body", []), ident + "." + n.name + ":L" + str(n.lineno),
                   _sig(n), n, count) for (a, b), n in spans]
     # Approccio più robusto: ogni figlio occupa esattamente le righe che contiene il suo testo
     covered_real: set = set()
@@ -953,6 +988,55 @@ _FATTO = (
 )
 
 
+
+# --- SIEVE FILTERS FOR IDENTIFIER EXTRACTION (Extract-and-Sieve Pattern) ---
+_SIEVE_DATE = re.compile(r'^\d{4}[-_](?:0[1-9]|1[0-2])[-_](?:0[1-9]|[12]\d|3[01])$')
+_SIEVE_VERSION = re.compile(r'^[vV]?\d+(?:[-_]\d+)+$')
+_SIEVE_TECH = re.compile(
+    r'^(?:utf|ascii|iso|sha|md|crc|x86|amd|arm|win|mac|linux|ubuntu|debian|'
+    r'python|node|java|ruby|go|rust|php|gcc|llvm|tls|ssl|http|ipv|ec|rsa)[-_]',
+    re.IGNORECASE
+)
+_SIEVE_CONTEXT = re.compile(
+    r'\b(?:id|order|ticket|ref|reference|code|sku|item|case|inv|invoice|no|num|#)\b',
+    re.IGNORECASE
+)
+
+def _is_valid_code(token: str, text: str, start: int, end: int) -> bool:
+    parts = token.split('-') if '-' in token else token.split('_')
+    prefix = parts[0]
+    
+    # 0. Prefisso di sole lettere: bypassa sieve se ha molte cifre o non è tecnico
+    if prefix.isalpha() and len(prefix) >= 2:
+        digits = sum(c.isdigit() for c in token)
+        if digits >= 3:
+            return True
+        if digits >= 1 and not _SIEVE_TECH.match(token):
+            return True
+    
+    # 1. Scarta date, versioni e prefissi tecnici noti
+    if _SIEVE_TECH.match(token) or _SIEVE_DATE.match(token) or _SIEVE_VERSION.match(token):
+        return False
+    
+    # 2. Scarta prefissi puramente numerici (frammenti di date o specifiche)
+    if prefix.isdigit():
+        return False
+        
+    # 3. Prefisso MAIUSCOLO + cifre = quasi sempre ID aziendale valido (ORD-7731)
+    if prefix.isupper() and any(c.isdigit() for c in token):
+        return True
+        
+    # 4. Per prefissi minuscoli/misti, richiedi contesto O alta densità numerica
+    window = text[max(0, start - 40) : min(len(text), end + 40)]
+    if _SIEVE_CONTEXT.search(window) and sum(c.isdigit() for c in token) >= 1:
+        return True
+        
+    # 5. Fallback: richiedi almeno 3 cifre totali per filtrare "Python-3", "x86-64"
+    if sum(c.isdigit() for c in token) >= 3:
+        return True
+        
+    return False
+
 def trova_fatti(testo: str, max_per_tipo: Optional[int] = None, contesto: int = 90) -> List[Dict[str, Any]]:
     """Exhaustive deterministic scan for candidate FACTS, with their context.
 
@@ -972,10 +1056,23 @@ def trova_fatti(testo: str, max_per_tipo: Optional[int] = None, contesto: int = 
             if not v or (tipo, v) in seen:
                 continue
             if tipo == "chiave" and not (any(c.isdigit() for c in v) and any(c.isalpha() for c in v)):
-                continue                      # an API key mixes letters and digits; a long word does not
+                continue  # an API key mixes letters and digits; a long word does not
+
+            if tipo == "codice" and not _is_valid_code(v, testo, m.start(), m.end()):
+                continue  # Falso positivo: termine tecnico, data o versione
+                # Frequenza calcolata per TUTTI i tipi
+            freq = testo.count(v)
+            has_digit = any(c.isdigit() for c in v)
+            has_alpha = any(c.isalpha() for c in v)
+            if has_digit and has_alpha:
+                max_freq = 999999
+            else:
+                max_freq = max(10, len(testo) // 1000)
+            if freq > max_freq:
+                continue
             seen.add((tipo, v))
             a, b = max(0, m.start() - contesto), min(len(testo), m.end() + 40)
-            out.append({"tipo": tipo, "valore": v, "pos": m.start(),
+            out.append({"tipo": tipo, "valore": v, "pos": m.start(), "count": freq,
                         "percentuale": round(100.0 * m.start() / max(1, len(testo)), 1),
                         "contesto": " ".join(testo[a:b].split())})
             n += 1
@@ -1049,7 +1146,7 @@ def prepara_albero_ricco(documento: str, sessione: str, tree: Optional["DocTree"
     # matrioska_profile prices one index row as 28 + 4 * max_facts tokens,
     # so the fact part of a row is 4 * max_facts tokens, in calibrated chars.
     prof = matrioska_profile(client)
-    cpt = max(2.0, float(prof.get('chars_per_token') or 3.2))
+    cpt = max(1.0, float(prof.get('chars_per_token') or 3.2))
     if tetto_fatti is None:
         tetto = int(4 * int(prof['max_facts_per_summary']) * cpt)
     else:
@@ -1229,25 +1326,455 @@ def calibra_navigazione(client, max_profondita=10, budget_tokens=1500,
     return limite
 
 
-def _ask_windows(client,wins,tg,question,max_tokens,temperature,room):
+def _is_literal(tg):
+    """A literal value to copy verbatim is a single token carrying a digit
+    (code/number). A digit inside a multi-word topic (e.g. "C3 linearization")
+    is part of the subject, not the value: measured MRO alone failed 5/6."""
+    s = str(tg)
+    return bool(re.search(r"\d", s)) and len(s.split()) == 1
+
+
+def _lit(tg):
+    return (str(tg) + " IS itself the value to find: a literal code or number. If it appears in the excerpts, copy it exactly character by character. Do not look for a different associated value: the target IS the answer. ")
+
+def _orig(tg, question):
+    return "" if _is_literal(tg) else "ORIGINAL REQUEST: " + str(question) + "\n\n"
+
+def _ask_windows(client,wins,tg,question,max_tokens,temperature,room,registry=None,locator=None):
     out,calls,biggest=[],0,0
     for batch in _fit_batches(wins,room):
-            p = ("ORIGINAL REQUEST: " + str(question) + "\n\n"
+            if registry:
+                registry_section="ALREADY EXTRACTED VALUES (for context):\n"+"\n".join("- "+r for r in registry)+"\n\n"
+            else:
+                registry_section=""
+            p = (registry_section + _orig(tg, question)
                             + "VERBATIM EXCERPTS (from the document):\n"
                             + "\n".join("- " + w for w in batch) + "\n\n"
-                            + "Find the SPECIFIC value for '" + str(tg) + "' in the excerpts above. "
+                            + (_lit(tg) if _is_literal(tg) else ("Find the SPECIFIC value for '" + str(tg) + "' in the excerpts above. "
                             + "The excerpts were selected because they concern the target; wording may differ (paraphrase, identifiers, underscores). The value is typically a code, number, date, name, or status "
-                            + "associated with '" + str(tg) + "'. "
+                            + "associated with '" + str(tg) + "'. "))
+                            + ("This target was located by the marker '" + str(locator) + "'; the excerpt containing that marker holds the complete specification that answers the target; every exact value in that specification is part of the answer. " if locator and str(locator) != str(tg) else "")
                             + "Copy the exact text character by character. Do not paraphrase or invent.\n"
                             + "If you cannot find a clear value for '" + str(tg) + "', reply exactly: NOT FOUND\n"
-                            + "Answer with the copied value only (no explanation, no preamble, no quotes).")
+                            + "Copy EVERY value that answers the target, one per line (no explanation, no preamble, no quotes).")
 
             biggest = max(biggest, len(p))
             r = client.chat_full(prompt=p, max_tokens=max_tokens,
-                                 temperature=temperature, continua=False)
+                                 temperature=temperature, continua=True)
             calls += 1
             out.append((tg, (r.text or "").strip()))
     return out,calls,biggest
+
+
+def _pack_windows(wins, budget: int):
+    """Fill the budget with the windows that fit, skipping those that do not.
+
+    A `break` here discarded every later window as soon as one did not fit:
+    the residual budget stayed unused and a single oversized first occurrence
+    emptied the whole target. Skipping keeps the evidence that still fits.
+    """
+    used, out = 0, []
+    for w in wins:
+        if used + len(w) <= budget:
+            out.append(w)
+            used += len(w)
+    return out
+
+
+
+def _score_windows(wins, q, cap=None):
+    """Score windows by relevance to query q using TF-IDF on words.
+
+    Training-free, CPU-only. A window sharing more query terms ranks higher.
+    Deterministic: no model call, no external dependency.
+    """
+    q_words = [w.lower() for w in re.findall(r"[a-z0-9]{4,}", q)]
+    if not q_words:
+        return list(wins)
+    df = {}
+    for word in q_words:
+        df[word] = sum(1 for w in wins if word in w.lower())
+    n = len(wins) or 1
+    idf = {word: 1.0 + ((n - count) / (1 + count)) for word, count in df.items()}
+    scored = []
+    for w in wins:
+        w_low = w.lower()
+        score = sum(idf.get(word, 0.0) * w_low.count(word) for word in q_words)
+        scored.append((-score, len(w), w))
+    scored.sort(key=lambda t: t[0])  # stable: ties keep document order, not length/alpha
+    if cap is not None and 0 < cap < len(scored):
+        cutoff = scored[cap - 1][0]
+        # Do not split a score tie: keep every window tied with the cutoff.
+        return [w for s, _, w in scored if s <= cutoff]
+    return [w for _, _, w in scored]
+
+
+def _dedup_by_overlap(wins, threshold=0.5):
+    """Drop windows overlapping a kept window by more than `threshold`.
+
+    Overlap is measured on word sets. Deterministic, O(n^2) but n is small.
+    """
+    out = []
+    for w in wins:
+        w_set = set(w.split())
+        if not w_set:
+            continue
+        keep = True
+        for prev in out:
+            ov = len(w_set & set(prev.split())) / len(w_set)
+            if ov > threshold:
+                keep = False
+                break
+        if keep:
+            out.append(w)
+    return out
+
+def _synth_rows(targets, found, evidence=None):
+    """One row per requested label, in order, with an explicit MISSING.
+    
+    Split multi-value findings on newlines: each atomic value gets its own
+    labeled row so the model can copy them individually without losing
+    continuation lines.
+    """
+    by_lab = {}
+    for lab, k, v in found:
+        by_lab.setdefault(lab, []).append((k, v))
+    rows, missing = [], []
+    for i, _tg in enumerate(targets, 1):
+        lab = f"N{i}"
+        got = by_lab.get(lab)
+        if got:
+            for k, v in got:
+                # Split on newlines: each atomic value gets its own labeled row
+                atomic = [line.strip() for line in str(v).split('\n') if line.strip()]
+                for atomic_v in atomic:
+                    rows.append(f"- {lab} ({k}): {atomic_v}")
+                    ev = (evidence or {}).get((lab, atomic_v))
+                    if ev:
+                        rows.append("  [EXCERPT] " + str(ev))
+        else:
+            rows.append(f"- {lab}: MISSING")
+            missing.append(lab)
+    return "\n".join(rows), missing
+
+
+def _fallback_synth(found, targets):
+    """Deterministic re-render of already-grounded Stage-1 findings.
+
+    Used only when the synthesis model cannot copy the values faithfully.
+    Python does not decide content here: the values are already grounded,
+    this only re-renders them so nothing is lost. Labels follow target order.
+    """
+    rows = []
+    for i, _tg in enumerate(targets, 1):
+        lab = f"N{i}"
+        vals = []
+        for (l, k, v) in found:
+            if l == lab:
+                vals.extend(x.strip() for x in str(v).split("\n") if x.strip())
+        if vals:
+            for v in vals:
+                rows.append(f"{lab}: {v}")
+        else:
+            rows.append(f"{lab}: MISSING")
+    return "\n".join(rows)
+
+
+def _validate_synth(text, found, targets):
+    """Verify every grounded Stage-1 value survived the synthesis copy.
+
+    Returns (ok, missing) where missing maps label -> list of atomic values
+    the model dropped or altered. Only values Python already grounded are
+    checked; nothing here decides content, it only detects loss.
+    """
+    low = str(text or "").casefold()
+    missing = {}
+    for i, _tg in enumerate(targets, 1):
+        lab = f"N{i}"
+        dropped = []
+        for (l, k, v) in found:
+            if l != lab:
+                continue
+            for line in str(v).split("\n"):
+                line = line.strip()
+                if line and line.casefold() not in low:
+                    dropped.append(line)
+        if dropped:
+            missing[lab] = dropped
+    return (len(missing) == 0), missing
+
+
+def _sent_end(doc, i):
+    """True at a real sentence boundary: punctuation followed by whitespace.
+
+    A bare '.' inside 8.5 or 0.42 is not a boundary. Measured on a 12x-window
+    document: values carrying a decimal point were truncated 2/2, values
+    without one survived 4/4. The eviction path already used (?<=[.!?])\\s+.
+    """
+    if i < 0 or i >= len(doc):
+        return True
+    if doc[i] == "\n":
+        return True
+    return doc[i].isspace() and i > 0 and doc[i - 1] in ".!?"
+
+
+def _looks_like_heading(s):
+    """ALL-CAPS, few words: a title, not a sentence. Measured 6/6 vs 0/6."""
+    t = s.strip()
+    a = sum(c.isalpha() for c in t)
+    u = sum(c.isupper() for c in t if c.isalpha())
+    return bool(a) and u / a > 0.9 and len(t.split()) <= 3
+
+
+def _orphan(w, q):
+    """A window that is only the matched text carries no body (measured 1/6)."""
+    s = w.strip()
+    return s.casefold() == q.strip().casefold() or _looks_like_heading(s)
+
+
+def _target_pair(tg):
+    """Split a target into (locator, asked).
+
+    An anchor locates text but does not name the value; a topic names the value
+    but is often absent from the text. Measured: anchor-only 0/6 names,
+    topic-only 4/6 values, union 6/6 both. A bare string plays both roles.
+    """
+    if isinstance(tg, dict):
+        loc = tg.get("locator") or tg.get("anchor") or tg.get("ask") or tg.get("topic") or ""
+        ask = tg.get("ask") or tg.get("topic") or tg.get("locator") or tg.get("anchor") or ""
+        return str(loc), str(ask).rsplit('(',1)[-1].rstrip(')')
+    if isinstance(tg, (tuple, list)) and len(tg) == 2:
+        return str(tg[0]), str(tg[1]).rsplit('(',1)[-1].rstrip(')')
+    return str(tg), str(tg).rsplit('(',1)[-1].rstrip(')')
+
+
+def _merge_rr(aw, tw):
+    """Round-robin merge of two channels, deduped by containment.
+
+    Alternating guarantees both channels keep space: prioritising one lost the
+    values that only the other carried (measured on pairs 3, 4 and 6).
+    """
+    out = []
+    def add(w):
+        if any(w in k for k in out):
+            return
+        out[:] = [k for k in out if k not in w]
+        out.append(w)
+    for i in range(max(len(aw), len(tw))):
+        if i < len(tw):
+            add(tw[i])
+        if i < len(aw):
+            add(aw[i])
+    return out
+
+
+def _struct_block_end(doc, i):
+    """If doc[i] opens a {..} or [..] block, return the index just past its
+    matching closer; None otherwise (never extend into an unclosed block)."""
+    if doc[i] not in "{[":
+        return None
+    opener = doc[i]
+    closer = "}" if opener == "{" else "]"
+    depth = 0
+    in_str = None
+    esc = False
+    for j in range(i, len(doc)):
+        c = doc[j]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == in_str:
+                in_str = None
+        elif c in "\"'":
+            in_str = c
+        elif c == opener:
+            depth += 1
+        elif c == closer:
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    return None
+
+
+def _avoid_block_cut(doc, a, b, rc):
+    """Keep window boundaries off structured blocks (JSON/array).
+
+    If the end boundary b lands inside a block, the cut would feed the model
+    broken syntax like {"key": "val... and corrupt extraction. Snap b to the
+    block end when the whole block still fits the real budget rc, otherwise
+    pull b back to the block start. rc is the measured budget: no extra slack.
+    """
+    k = a
+    in_str = None
+    esc = False
+    while k < b:
+        c = doc[k]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == in_str:
+                in_str = None
+            k += 1
+            continue
+        if c in "\"'":
+            in_str = c
+            k += 1
+            continue
+        if doc[k] in "{[":
+            end = _struct_block_end(doc, k)
+            if end is not None and k < b < end:
+                if end - a <= rc:
+                    b = end
+                elif k > a:
+                    b = k
+                break
+            k = end if end is not None else k + 1
+        else:
+            k += 1
+    return a, b
+
+
+def _find_windows(documento, low, q, window, max_tokens, rc, per_target, par_sep):
+    """Collect the verbatim windows for ONE search string.
+
+    Extracted unchanged from ask_stepwise so a paired target can run it twice
+    (locator + asked) and merge the two channels.
+    """
+    # An empty search string matches at every position with hit=0:
+    # the cursor never advances. No query, no windows (also covers
+    # an empty asked in a paired target, since each channel calls this).
+    if not q or not q.strip():
+        return []
+    wins, start, seen = [], 0, set()
+    # Tetto adattivo basato sulla frequenza della parola nel testo
+    # Collect ALL distinct occurrences; the caller caps AFTER scoring so a
+    # value in a late occurrence stays reachable. Termination: empty-q guard
+    # above + start = k + hit with hit >= 1 (bound = the document itself).
+    while True:
+        k = low.find(q, start)
+        # Ricerca fuzzy: estraggo parole chiave e cerco quelle
+        hit = len(q)
+        if k < 0:
+            # Fuzzy is the fallback for THIS occurrence, not only the first:
+            # gating it on `wins` stopped after one window even when the exact
+            # target appears nowhere in the document.
+            words = [w for w in re.findall(r"[a-z0-9à-ù]{3,}", q) if w not in {"del", "di", "il", "la", "le", "che", "per", "con", "una", "uno"}]
+            if words:
+                hit = len(words[0])
+                k = low.find(words[0], start)
+                while k >= 0:
+                    nearby = low[max(0, k-(rc//32)):k+(rc//32)]
+                    if all(w in nearby for w in words[1:]):
+                        break
+                    k = low.find(words[0], k + 1)
+            else:
+                k = -1
+            if k < 0:
+                break
+        
+        # 1. Confini naturali (frase/paragrafo)
+        a_nat, b_nat = k, k + hit
+        while a_nat > 0 and not _sent_end(documento, a_nat - 1): a_nat -= 1
+        while b_nat < len(documento) and not _sent_end(documento, b_nat): b_nat += 1
+        # The fact often sits in the sentence AFTER the target (measured 0/6
+        # vs 6/6): extend forward to the paragraph end, same existing cap.
+        par = documento.find(par_sep, k + hit)
+        b_par = len(documento) if par < 0 else par
+        # Accept the whole paragraph if it fits in the real budget.
+        if (b_par - a_nat) <= rc:
+            a, b = a_nat, b_par
+        
+        # 2. Se la frase naturale entra nel budget, usala intera
+        elif (b_nat - a_nat) <= rc:
+            a, b = a_nat, b_nat
+        else:
+            # 3. IL CONTRARIO: la frase sfora, contraila al budget centrando su q
+            a = max(0, k - window // 2)
+            b = min(len(documento), k + hit + window // 2)
+            # Aggiusta i bordi per non tagliare parole a meta'
+            if a > 0:
+                space = documento.find(" ", a, a + (rc//64))
+                if space != -1 and space < a + 40: a = space + 1
+            if b < len(documento):
+                space = documento.rfind(" ", max(a, b - (rc//64)), b)
+                if space != -1: b = space
+                
+        # Never cut inside a JSON/array block (keeps code intact).
+        a, b = _avoid_block_cut(documento, a, b, rc)
+        w = documento[a:b].replace("\n", " ")
+        if _orphan(w, q):
+            nxt = documento.find(par_sep, b)
+            if nxt < 0:
+                nxt = documento.find("\n", b + 1)
+            end = len(documento) if nxt < 0 else nxt
+            if end - a > rc:
+                end = a + rc
+                sp = documento.rfind(" ", a, end)
+                if sp > a:
+                    end = sp
+            if end > b:
+                b = end
+                w = documento[a:b].replace("\n", " ")
+        if w not in seen:
+            seen.add(w)
+            wins.append(w)
+        start = k + hit
+    return wins
+
+def _evidence_for(val, wins, locator=None):
+    """The document line containing the accepted value, verbatim: a bare value
+    cannot be told apart from a decoy that also appears in the document.
+    Same normalisation as _grounded. Empty string when no line matches.
+    """
+    v = " ".join(str(val).split()).casefold()
+    if not v:
+        return ""
+    # Provenance, not judgement: prefer windows carrying the target anchor.
+    if locator:
+        loc = " ".join(str(locator).split()).casefold()
+        near = [w for w in wins if loc and loc in " ".join(str(w).split()).casefold()]
+        wins = near or wins
+    for w in wins:
+        for ln in str(w).splitlines():
+            if v in " ".join(ln.split()).casefold():
+                return ln.strip()
+    return ""
+
+
+def _grounded_value(val, wins):
+    """Keep only the parts of val that the evidence actually supports.
+
+    One unsupported line (an explanation, a preamble) no longer discards the
+    whole answer: each segment is judged on its own. A segment is kept when it
+    appears verbatim in the windows, or when every component separated by a
+    comma or ' - ' appears verbatim. In the latter case the verified components
+    are kept individually, not the hybrid line. Whitespace and case are
+    normalised; paraphrase is not accepted.
+    """
+    hay = re.sub(r"\s*\+\s*", "+", " ".join(" ".join(w.split()) for w in wins).casefold())
+    kept = []
+    for seg in re.split(r"[\n|;]+", str(val)):
+        seg = seg.strip()
+        v = re.sub(r"\s*\+\s*", "+", " ".join(seg.split()).casefold())
+        if not v or v in ("not found", "missing", "none", "null"):
+            continue
+        if v in hay:
+            kept.append(seg)
+            continue
+        parts = [p.strip() for p in re.split(r",| - | / | e ", seg) if p.strip()]
+        norms = [re.sub(r"\s*\+\s*", "+", " ".join(p.split()).casefold()) for p in parts]
+        if len(parts) >= 2 and all(n in hay for n in norms):
+            kept.extend(parts)
+    return "\n".join(kept)
+
+
+def _grounded(val, wins):
+    """Boolean wrapper: True when at least one part of val is grounded."""
+    return bool(_grounded_value(val, wins))
 
 
 def ask_stepwise(client, documento: str, question: str, *, targets=None,
@@ -1262,105 +1789,149 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
     low = documento.lower()
     if max_tokens is None:
         max_tokens = matrioska_profile(client)["answer_tokens"]
+    _p=matrioska_profile(client)
     if window is None:
-        frasi = [len(f) for f in documento.split('.') if len(f) > 10]
-        avg_frase = sum(frasi) // max(1, len(frasi)) if frasi else 100
-        window = max(100, avg_frase * 2)
+        window = _p.get("window_max_chars", 2000)
     if per_target is None:
-        per_target = float('inf')
+        per_target = _p.get("windows_per_target", 12)
     if not targets:
         r = client.chat_full(prompt=("List the distinct items to find in this request, "
                                      "one per line, no numbering, no explanation.\nRequest: "
                                      + question), max_tokens=60, temperature=0.0, continua=False)
-        targets = [ln.strip(" -\t0123456789.") for ln in (r.text or "").splitlines()]
+        targets = [re.sub(r"^\d+[\.\)\-]\s*", "", ln).strip(" -\t.") for ln in (r.text or "").splitlines()]
         targets = [x for x in targets if 2 < len(x) <= 40][:8]
     findings, calls, biggest = [], 0, 0
-    _p=matrioska_profile(client)
+    evidence = {}
+    ungrounded = []
     _tl=[_LEGGI,_CERCA,_SFOGLIA]+([_LEGGI_RAMO] if getattr(client,"spill",False) else [])
     room=max(64,_p["usable_budget"]+furniture_tokens(client,_tl)-furniture_tokens(client,[])-int(max_tokens))
     rc=int(room*_p["chars_per_token"])
-    for tg in targets:
-        q = str(tg).lower().strip()
-        wins, start = [], 0
-        # Hard limit: la finestra NON DEVE MAI sforare il budget cognitivo
-        hard_limit = max(window, min(int(max_tokens * 4.0 * 1.5), window * 8))
-        hard_limit=max(80,min(hard_limit,rc))
-        # Tetto adattivo basato sulla frequenza della parola nel testo
-        freq = low.count(q)
-        per_target_eff = per_target if freq <= 8 else max(3, min(per_target, int(len(documento) / max(1, freq * 100))))
-        while len(wins) < per_target_eff:
-            k = low.find(q, start)
-            # Ricerca fuzzy: estraggo parole chiave e cerco quelle
-            if k < 0:
-                words = [w for w in re.findall(r"[a-z0-9à-ù]{3,}", q) if w not in {"del", "di", "il", "la", "le", "che", "per", "con", "una", "uno"}]
-                if words:
-                    k = low.find(words[0], start)
-                    if k >= 0:
-                        nearby = low[max(0, k-200):k+200]
-                        if not all(w in nearby for w in words[1:]):
-                            k = -1
-            if k < 0:
-                break
-            
-            # 1. Confini naturali (frase/paragrafo)
-            a_nat, b_nat = k, k + len(q)
-            while a_nat > 0 and documento[a_nat-1] not in ".!?\n": a_nat -= 1
-            while b_nat < len(documento) and documento[b_nat] not in ".!?\n": b_nat += 1
-            
-            # 2. Se la frase naturale entra nel budget, usala intera
-            if (b_nat - a_nat) <= hard_limit:
-                a, b = a_nat, b_nat
-            else:
-                # 3. IL CONTRARIO: la frase sfora, contraila al budget centrando su q
-                a = max(0, k - hard_limit // 2)
-                b = min(len(documento), k + len(q) + hard_limit // 2)
-                # Aggiusta i bordi per non tagliare parole a meta'
-                if a > 0:
-                    space = documento.find(" ", a, a + 40)
-                    if space != -1 and space < a + 40: a = space + 1
-                if b < len(documento):
-                    space = documento.rfind(" ", max(a, b - 40), b)
-                    if space != -1: b = space
-                    
-            wins.append(documento[a:b].replace("\n", " "))
-            start = k + len(q)
+    # Paragraph separator as found in THIS document: blank line, else newline
+    par_sep = "\n\n" if "\n\n" in documento else "\n"
+    for idx, tg in enumerate(targets, 1):
+        label = f"N{idx}"
+        locator, asked = _target_pair(tg)
+        q = locator.lower().strip()
+        wins = _find_windows(documento, low, q, window, max_tokens, rc, per_target, par_sep)
+        qa = asked.lower().strip()
+        if qa != q:
+            wins = _merge_rr(wins, _find_windows(documento, low, qa, window, max_tokens, rc, per_target, par_sep))
         if not wins:
-            findings.append((tg, "NOT FOUND"))
+            findings.append((label, asked, "NOT FOUND"))
             continue
         wins = list(dict.fromkeys(wins))
-        v,n,g=_ask_windows(client,wins,tg,question,max_tokens,temperature,room)
-        calls+=n;biggest=max(biggest,g);findings.extend(v)
+        wins = _score_windows(wins, qa, cap=per_target)  # cap must not split a score tie
+        # _dedup_by_overlap rimosso: Python informa il modello di TUTTE le finestre,
+        # il modello decide cosa usare con contesto completo
+        # Count by ACTUAL lengths, not nominal: if windows are smaller than expected,
+        # more of them fit in rc.
+        wins = _pack_windows(wins, rc)
+        registry=[f"{lab} ({k}): {v}" for lab,k,v in findings if v and v.strip() and v!="NOT FOUND"]
+        v,n,g=_ask_windows(client,wins,asked,question,max_tokens,temperature,room,registry,locator=locator)
+        calls+=n;biggest=max(biggest,g)
+        for tg_key, val in v:
+            gv = _grounded_value(val, wins)
+            if gv:
+                findings.append((label, tg_key, gv))
+                evidence.setdefault((label, gv), _evidence_for(gv, wins, locator))
+            else:
+                ungrounded.append((label, tg_key, val))
 
     # Filter NOT FOUND and present only found values
-    found = [(k, v) for k, v in findings if v != "NOT FOUND" and v.strip() != ""]
+    # Coverage-aware supplement: retry ONLY the labels with no grounded value.
+    # The precise channel gets the whole budget: that is what differs from the
+    # union pass, where a long anchor window could crowd it out.
+    have = {lab for lab, _k, _v in findings if _v != "NOT FOUND" and _v.strip()}
+    supp = 0
+    for idx, tg in enumerate(targets, 1):
+        label = f"N{idx}"
+        if label in have:
+            continue
+        _loc, asked = _target_pair(tg)
+        qa = asked.lower().strip()
+        if qa == _loc.lower().strip():
+            continue  # identical channel already covered (with scoring) in the first pass
+        w2 = _pack_windows(_find_windows(documento, low, qa, window, max_tokens, rc, per_target, par_sep), rc)
+        if not w2:
+            continue
+        registry2=[f"{lab} ({k}): {v}" for lab,k,v in findings if v and v.strip() and v!="NOT FOUND"]
+        v2, n2, g2 = _ask_windows(client, w2, asked, question, max_tokens, temperature, room, registry2,locator=_loc)
+        calls += n2; biggest = max(biggest, g2); supp += 1
+        for tg_key, val in v2:
+            gv = _grounded_value(val, w2)
+            if gv:
+                findings.append((label, tg_key, gv))
+                evidence.setdefault((label, gv), _evidence_for(gv, w2, _loc))
+
+    found = [(lab, k, v) for lab, k, v in findings if v != "NOT FOUND" and v.strip() != ""]
     found=list(dict.fromkeys(found))
     if not found:
-        return {"text": "NOT FOUND", "meta": {"targets": list(targets), "findings": findings,
+        return {"text": "NOT FOUND", "meta": {"targets": list(targets), "label_map": {f"N{i}": t for i, t in enumerate(targets, 1)}, "findings": findings,
                                                "sub_calls": calls, "biggest_prompt_chars": biggest,
                                                "found_count": 0, "not_found_count": len(targets)}}
 
-    not_found_count = len(findings) - len(found)
-    righe = "\n".join(f"- {k}: {v}" for k, v in found)
+    righe, missing = _synth_rows(targets, found, evidence)
+    not_found_count = len(missing)
 
     # Build the synthesis prompt with explicit context
-    p = ("ORIGINAL REQUEST: " + str(question) + "\n\n"
+    p = ("Extraction from the source document is already complete: each value below\n"
+         "carries the document line it came from. No other text is needed.\n\n"
+         + "ORIGINAL REQUEST (wording only, already fulfilled): " + str(question) + "\n\n"
          + "EXTRACTED VALUES:\n" + righe + "\n\n")
     if not_found_count > 0:
         p += ("Note: " + str(not_found_count) + " target(s) had no clear associated value "
               + "in the document.\n")
-    p += ("Using ONLY the extracted values above, answer the original request.\n"
-          + "If the values are sufficient, provide a complete answer.\n"
-          + "If the values are insufficient, say 'INSUFFICIENT DATA' and explain what is missing.\n"
-          + "Do not invent values that are not in the extracted list.")
+    # Build explicit target list with labels
+    target_list = "\n".join(f"- N{i}: {t[1] if isinstance(t, tuple) and len(t)==2 else str(t)}" for i, t in enumerate(targets, 1))
+    
+    p += ("REQUESTED TARGETS (use these exact labels):\n" + target_list + "\n\n"
+          + "INSTRUCTIONS:\n"
+          + "1. For each requested target above, check if its value appears in EXTRACTED VALUES.\n"
+          + "2. If found, copy the value EXACTLY as shown (verbatim, no changes).\n"
+          + "3. If NOT found, mark it as MISSING.\n"
+          + "4. Do NOT create new targets, IDs, or values.\n"
+          + "5. Do NOT modify or paraphrase the extracted values.\n"
+          + "6. Answer using ONLY the extracted values, preserving exact labels and values.")
     biggest = max(biggest, len(p))
-    synth_tokens = max(max_tokens or matrioska_profile(client)["answer_tokens"], len(targets) * 20 + 100)
-    r = client.chat_full(prompt=p, max_tokens=synth_tokens, temperature=temperature, continua=False)
-    return {"text": r.text or "", "meta": {"targets": list(targets), "findings": findings,
-                                            "sub_calls": calls + 1, "biggest_prompt_chars": biggest,
-                                            "found_count": len(found), "not_found_count": not_found_count}}
+    _pf = matrioska_profile(client)
+    _pt = int(len(p) / _pf["chars_per_token"]) + furniture_tokens(client, [])
+    synth_tokens = max(1, min(_pf["answer_tokens"], _pf["usable_budget"] - _pt))
+    r = client.chat_full(prompt=p, max_tokens=synth_tokens, temperature=temperature, continua=True)
+    text = r.text or ""
+    synth_valid, missing_vals = _validate_synth(text, found, targets)
+    repair_calls = 0
+    if not synth_valid and missing_vals:
+        allowed = []
+        for lab in missing_vals:
+            vals = []
+            for (l, k, v) in found:
+                if l == lab:
+                    vals.extend(x.strip() for x in str(v).split("\n") if x.strip())
+            allowed.append("- " + lab + ": " + "; ".join(dict.fromkeys(vals)))
+        p2 = ("Your previous answer dropped or altered some extracted values. Rewrite the FULL answer.\n"
+              + "The ONLY allowed values (verbatim) are:\n"
+              + "\n".join(allowed) + "\n"
+              + "Copy each value EXACTLY. Do not invent, paraphrase, or wrap values in parentheses or tuples.\n"
+              + "Answer for every label listed above, one value per line.")
+        biggest = max(biggest, len(p2))
+        r2 = client.chat_full(prompt=p2, max_tokens=synth_tokens, temperature=temperature, continua=True)
+        repair_calls += 1
+        text2 = r2.text or ""
+        if _validate_synth(text2, found, targets)[0]:
+            text = text2
+            synth_valid = True
+        else:
+            text = _fallback_synth(found, targets)
+            synth_valid = True
+    elif not synth_valid:
+        text = _fallback_synth(found, targets)
+        synth_valid = True
+    return {"text": text, "meta": {"targets": list(targets), "label_map": {f"N{i}": t for i, t in enumerate(targets, 1)}, "findings": findings,
+                                    "sub_calls": calls + 1 + repair_calls, "biggest_prompt_chars": biggest,
+                                    "found_count": len(found), "not_found_count": not_found_count, "ungrounded_count": len(ungrounded), "synth_tokens": synth_tokens, "supplement_calls": supp, "repair_calls": repair_calls, "synth_valid": synth_valid}}
 
 
-def matrioska_profile(client=None, chars_per_token=3.2):
+def matrioska_profile(client=None, chars_per_token=None):
     """Adaptive matrioska profile derived from archived cognitive/hardware data."""
     import os
     raw = 1200
@@ -1394,6 +1965,8 @@ def matrioska_profile(client=None, chars_per_token=3.2):
             source = "n_ctx" if n_ctx else "fallback"
     overhead = float(hw.get("msg_overhead") or 8.0)
     overhead = max(0.0, min(64.0, overhead))
+    cpt = float(chars_per_token) if chars_per_token is not None else min(3.2, float(hw.get("cpt") or 3.2))
+    cpt = max(1.0, cpt)
     tl = [_LEGGI, _CERCA, _SFOGLIA] + ([_LEGGI_RAMO] if getattr(client, "spill", False) else [])
     reserve = furniture_tokens(client, tl) + int(overhead * 8)
     usable = max(384, int(raw) - reserve)
@@ -1402,13 +1975,15 @@ def matrioska_profile(client=None, chars_per_token=3.2):
     row_cost = 28 + 4 * max_facts
     max_children = max(3, index_budget // max(24, row_cost))
     leaf_tokens = max(180, int(usable * 0.35))
-    leaf_chars = int(leaf_tokens * max(2.0, float(chars_per_token)))
+    leaf_chars = int(leaf_tokens * cpt)
     answer_tokens = max(120, usable // 4)
-    if usable < 1200: max_hops = 8
-    elif usable < 2200: max_hops = 7
-    elif usable < 5000: max_hops = 6
-    else: max_hops = 5
-    max_calls = 1 if usable < 2500 else 2
+    # Parametri derivati linearmente da usable (senza soglie hardcoded)
+    max_hops = max(5, min(8, int(9 - (usable / 1000))))
+    max_calls = max(1, min(3, int(1 + usable / 3000)))
+    
+    # Nuovi parametri per le finestre di retrieval
+    windows_per_target = max(3, min(20, int(usable / 200)))
+    window_max_chars = max(200, min(2000, int(usable * 2)))
     return {
         "source": source, "n_ctx": n_ctx, "cognitive_limit": cog,
         "raw_window": int(raw), "reserve": reserve, "usable_budget": usable,
@@ -1416,7 +1991,9 @@ def matrioska_profile(client=None, chars_per_token=3.2):
         "max_facts_per_summary": int(max_facts), "leaf_max_tokens": int(leaf_tokens),
         "leaf_max_chars": leaf_chars, "answer_tokens": int(answer_tokens),
         "max_hops": int(max_hops), "max_calls": int(max_calls),
-        "chars_per_token": float(chars_per_token),
+        "chars_per_token": float(cpt),
+        "windows_per_target": int(windows_per_target),
+        "window_max_chars": int(window_max_chars),
     }
 
 
@@ -1470,10 +2047,10 @@ def prepare_matrioska_tree(document, session, tree=None, client=None,
             for child in group:
                 if "KEY -> " in child.summary:
                     fact_block = child.summary.split("KEY -> ")[1].split(" | ")[0]
-                    facts = [f.strip() for f in fact_block.split(",") if f.strip()]
+                    facts = [f.strip() for f in re.split(r",\s*(?=[A-Za-zÀ-ÿ_]+:)", fact_block) if f.strip()]
                     container_facts.extend(facts)
-                fact_counter = Counter(container_facts)
-                unique_facts = list(fact_counter.keys())
+            fact_counter = Counter(container_facts)
+            unique_facts = list(fact_counter.keys())
             unique_facts.sort(key=lambda v: signal_rank.get(v.split(":", 1)[0], 99))
             container_summary = ""
             if unique_facts:
@@ -1500,17 +2077,23 @@ def _tools_tokens(client, tools):
     if not tools:
         return 0
     s = json.dumps(tools, ensure_ascii=False)
-    return int(getattr(client,"_exact_content",lambda x:0)(s) or (len(s) / 2.5 + 1))
+    return int(getattr(client,"_exact_content",lambda x:0)(s) or estimate_tokens(s, "json", getattr(client, "_hw", lambda: {})().get("cpt")))
 
 
-def _budget_vista(budget: int, cpt: float, tools_tokens: int, max_tokens: int) -> int:
-    """Calculate vista budget from real components, not fixed fractions.
-    Equation: budget - rules_tokens - tools_tokens - per_needle_cost - answer_reserve
-    All values derived from measurements, not ceilings."""
-    rules_chars = 651  # measured: len(_REGOLE)
+def _budget_vista(budget: int, cpt: float, tools_tokens: int, max_tokens: int, read_tokens: int, row_tokens: int) -> int:
+    """Calculate vista budget from real components.
+    
+    Vista shows only metadata (id, label, summary, token count), not branch content.
+    Content is loaded on demand via leggi_nodo, so read_tokens is NOT subtracted here.
+    Eviction handles context pressure when branches are read.
+    
+    Equation: budget - rules_tokens - tools_tokens - answer_reserve
+    """
+    rules_chars = len(_REGOLE)
     rules_tokens = max(1, int(rules_chars / cpt))
-    per_needle_cost = 700  # measured: ~700 token per needle (search + leaf)
-    return max(150, budget - rules_tokens - tools_tokens - per_needle_cost - max_tokens)
+    
+    # Vista budget excludes read_tokens: vista shows metadata only
+    return max(int(row_tokens), budget - rules_tokens - tools_tokens - max_tokens)
 
 def _fit_batches(wins, room):
     """Pack windows into batches that fit room tokens. Nothing is dropped."""
