@@ -38,6 +38,32 @@ Small context windows
     inconclusive one changes nothing. You can set it by hand: ``cognitive_limit=`` or
     BOCCONCINI_COGNITIVE_LIMIT; BOCCONCINI_NO_COGNITIVE=1 ignores it.
 
+CHANGELOG 5.0.2 (changes to 5.0.1; tests 43/43 + 25/25 A+B on PC and Termux)
+
+  * One entry point: ask() is now imported explicitly in __init__.py (not
+    only via `from .client import *`); one exit: ChatReply from chat_full(),
+    str from ask(). New CLI: python3 -m bocconcini "domanda" / --split file
+    / --check, plus [project.scripts] bocconcini.
+  * bocconcini_tree.py and bocconcini_docs.py exist as deprecated shims
+    (removed in 6.0), as promised in 5.0.0; bocconcini._stitch is exported again.
+  * _reduce_messages() fused branch: a message with no "\\n\\n" separator is
+    a single request, not a fused one: reduction is REFUSED (reduce_skipped),
+    never duplicated. No compression, no loss.
+  * naviga()/ask_stepwise() accept any client with chat_full(): missing
+    _prompt_tokens falls back to the pessimistic _msg_tokens estimate.
+  * ask_stepwise synthesis is now a COPY task (draft lines "N1: value /
+    N2: MISSING" to copy, one per line); format is validated and, if the
+    model adds meta-text or bare values, Python extracts the N-lines or
+    falls back to the deterministic draft. _grounded_value() normalises
+    separators (/, =, e, +, -) before comparing: same words, same order,
+    different punctuation still grounds; paraphrase is still refused.
+    Windows are never dropped by _pack_windows any more: _ask_windows()
+    batches them by room, so a late window is never lost.
+  * albero_codice: the trailing empty line of a file ending in "\\n" no
+    longer counts as an extra line (lossless test green).
+  * Tests back in the repo root: test_bocconcini.py (31), test_regressioni.py
+    (12), benchmark_tank.py, test_sintesi_ab.py (25), test_live_piccolo.py.
+
 CHANGELOG 5.0.0 (changes to 4.3.0; verified on the installed wheel)
 
   * Layout: monolith split into client/docs/memory/rami; bocconcini_tree
