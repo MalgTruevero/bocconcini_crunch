@@ -336,6 +336,26 @@ def _msg_tokens(msgs: List[Dict[str, Any]], cpt: float, per_msg: float = 8.0) ->
     return int(sum(len(str(m.get("content") or "")) for m in msgs) / cpt + per_msg * len(msgs))
 
 
+def _client_prompt_tokens(client: Any, msgs: List[Dict[str, Any]], tools_tokens: int = 0,
+                          cpt: float = 3.2, per_msg: float = 8.0) -> int:
+    """Conta i token del prompt con QUALSIASI client.
+
+    LlamaCppClient ha il conteggio esatto (_prompt_tokens, con tokenizer del
+    server + overhead appreso). Un client generico con solo chat_full() non
+    ce l'ha: in quel caso si usa la stima pessimistica _msg_tokens() + i token
+    degli strumenti. La stima sovra-conta, quindi il budget resta prudente
+    e non si rischia di mandare un prompt troppo grande: si perde precisione,
+    mai informazione.
+    """
+    fn = getattr(client, "_prompt_tokens", None)
+    if callable(fn):
+        try:
+            return int(fn(msgs, tools_tokens))
+        except Exception:
+            pass
+    return int(_msg_tokens(msgs, cpt, per_msg) + (tools_tokens or 0))
+
+
 def _evict(msgs: List[Dict[str, Any]], budget: int, cpt: float, per_msg: float = 8.0, question: str = "", cost=None) -> int:
     """Replace OLDER branch contents with a declared stub. Reversible: the text is
     on disk. The NEWEST branch is never removed -- the model just asked for it."""
@@ -666,10 +686,10 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
         final = turn >= hops
         tools_now = None if final else [_LEGGI, _CERCA, _SFOGLIA] + ([_LEGGI_RAMO] if getattr(client, "spill", False) else [])
         tt = _tools_tokens(client, tools_now)
-        meta["evicted"] += _evict(msgs, max(200, budget - max_tokens), cpt, ovh, question, cost=lambda ms: client._prompt_tokens(ms, tt))
+        meta["evicted"] += _evict(msgs, max(200, budget - max_tokens), cpt, ovh, question, cost=lambda ms: _client_prompt_tokens(client, ms, tt, cpt, ovh))
         try:
             tt = _tools_tokens(client, tools_now)
-            pt = client._prompt_tokens(msgs, tt)
+            pt = _client_prompt_tokens(client, msgs, tt, cpt, ovh)
         except Exception:
             pt = _msg_tokens(msgs, cpt, ovh) + tt
         if pt > budget:
@@ -680,10 +700,10 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
                         eff = _eff_max(pt, True)
                         if cog and pt > int(cog * 0.9):
                             meta["evicted"] += _evict(msgs, int(cog * 0.7), cpt, ovh, question,
-                                                     cost=lambda ms: client._prompt_tokens(ms, 0))
+                                                     cost=lambda ms: _client_prompt_tokens(client, ms, 0, cpt, ovh))
                         else:
                             meta["evicted"] += _evict(msgs, budget, cpt, ovh, question,
-                                                     cost=lambda ms: client._prompt_tokens(ms, 0))
+                                                     cost=lambda ms: _client_prompt_tokens(client, ms, 0, cpt, ovh))
                         r = client.chat_full(messages=msgs, tools=None, temperature=temperature,
                                             max_tokens=eff, continua=False)
                         if getattr(r, "finish_reason", "") == "length":
@@ -706,7 +726,7 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
             eff = _eff_max(pt, final)
             if cog and pt > int(cog * 0.9):
                 meta["evicted"] += _evict(msgs, int(cog * 0.7), cpt, ovh, question,
-                                         cost=lambda ms: client._prompt_tokens(ms, tt))
+                                         cost=lambda ms: _client_prompt_tokens(client, ms, tt, cpt, ovh))
             r = client.chat_full(messages=msgs, tools=tools_now, tool_choice=tc,
                                 temperature=temperature, max_tokens=eff, continua=False)
             if getattr(r, "finish_reason", "") == "length":
@@ -788,7 +808,7 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
                 from .rami import ensure_store, read_branch_page
                 ensure_store(client)
                 try:
-                    cap = max(1, int(((cog or budget) - client._prompt_tokens(msgs, _tools_tokens(client, tools_now)) - max_tokens) * cpt))
+                    cap = max(1, int(((cog or budget) - _client_prompt_tokens(client, msgs, _tools_tokens(client, tools_now), cpt, ovh) - max_tokens) * cpt))
                     res = read_branch_page(client._store, branch_id, args, cap)
                     msgs.append({"role": "tool", "tool_call_id": call.get("id") or "", "content": res["content"], "_node": branch_id})
                 except Exception as exc:
@@ -864,7 +884,7 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
     if not answer and not meta["stopped"]:
         meta["stopped"] = "no_answer"
     tt = _tools_tokens(client, tools_now)
-    meta["evicted"] += _evict(msgs, budget, cpt, ovh, question, cost=lambda ms: client._prompt_tokens(ms, tt))
+    meta["evicted"] += _evict(msgs, budget, cpt, ovh, question, cost=lambda ms: _client_prompt_tokens(client, ms, tt, cpt, ovh))
     return {"text": answer, "meta": meta, "messages": msgs}
 
 _DEFNODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
@@ -943,7 +963,13 @@ def albero_codice(path: Any, counter: Optional[Callable[[str], int]] = None) -> 
     mods: List[DocNode] = []
     for f in files:
         src = f.read_text(encoding="utf-8", errors="replace")
+        # Un file che finisce con "\n" non ha una riga in piu': split("\n")
+        # ne crea una vuota fantasma che falsava il conteggio lossless.
+        # splitlines() conta solo le righe vere (una riga vuota FINALE vera,
+        # cioe' "\n\n", resta: splitlines() la vede, [:-1] no).
         lines = src.split("\n")
+        if src.endswith("\n"):
+            lines = lines[:-1]
         try:
             mod = ast.parse(src)
         except SyntaxError as exc:
@@ -1480,6 +1506,40 @@ def _fallback_synth(found, targets):
     return "\n".join(rows)
 
 
+_SYNTH_LINE = re.compile(r"^N(\d+)\s*:\s*(.*)$")
+
+
+def _synth_format_ok(text, targets):
+    """True se ogni riga non vuota e' 'N<n>: ...' con n tra 1 e len(targets)."""
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    if not lines:
+        return False
+    return all(_SYNTH_LINE.match(ln) and 1 <= int(_SYNTH_LINE.match(ln).group(1)) <= len(targets)
+               for ln in lines)
+
+
+def _extract_synth_lines(text, targets):
+    """Estrae deterministicamente le righe 'N<n>: valore' da un testo.
+
+    Usato quando il modello ha copiato i valori giusti ma ha aggiunto
+    preamboli o meta-commenti: si tengono solo le righe in formato, una per
+    etichetta (la prima), e si marcano MISSING le etichette assenti. I valori
+    sono quelli gia' validati da _validate_synth: nessuna perdita, solo
+    pulizia del formato.
+    """
+    got = {}
+    for ln in str(text or "").splitlines():
+        m = _SYNTH_LINE.match(ln.strip())
+        if m and 1 <= int(m.group(1)) <= len(targets) and m.group(1) not in got:
+            got[m.group(1)] = m.group(2).strip()
+    if not got:
+        return None
+    rows = []
+    for i in range(1, len(targets) + 1):
+        rows.append(f"N{i}: {got.get(str(i), 'MISSING')}")
+    return "\n".join(rows)
+
+
 def _validate_synth(text, found, targets):
     """Verify every grounded Stage-1 value survived the synthesis copy.
 
@@ -1730,44 +1790,64 @@ def _evidence_for(val, wins, locator=None):
     cannot be told apart from a decoy that also appears in the document.
     Same normalisation as _grounded. Empty string when no line matches.
     """
-    v = " ".join(str(val).split()).casefold()
+    v = _norm_sep(val)
     if not v:
         return ""
     # Provenance, not judgement: prefer windows carrying the target anchor.
     if locator:
-        loc = " ".join(str(locator).split()).casefold()
-        near = [w for w in wins if loc and loc in " ".join(str(w).split()).casefold()]
+        loc = _norm_sep(locator)
+        near = [w for w in wins if loc and loc in _norm_sep(w)]
         wins = near or wins
     for w in wins:
         for ln in str(w).splitlines():
-            if v in " ".join(ln.split()).casefold():
+            if v in _norm_sep(ln):
                 return ln.strip()
     return ""
+
+
+_SEP_RUN = re.compile(r"\s*(?:[,;:/=+\-\u2013\u2014&]|\be\b|\band\b|\bo\b)\s*", re.I)
+
+
+def _norm_sep(s: str) -> str:
+    """Normalizza SOLO i separatori, mai le parole.
+
+    Virgola, punto e virgola, due punti, slash, uguale, piu', trattino,
+    "e"/"and"/"o" diventano un singolo spazio, da entrambe le parti del
+    confronto. "A/B", "A, B", "A e B" e "A - B" diventano tutti "a b".
+    I codici restano riconoscibili perche' la stessa normalizzazione vale
+    per le finestre: "PY-GIL-4819" diventa "py gil 4819" in entrambi i casi.
+    I punti decimali (8.5) e le parole non si toccano: la parafrasi resta
+    rifiutata, solo la punteggiatura puo' differire.
+    """
+    s = " ".join(str(s).split()).casefold()
+    s = _SEP_RUN.sub(" ", s)
+    return " ".join(s.split())
 
 
 def _grounded_value(val, wins):
     """Keep only the parts of val that the evidence actually supports.
 
     One unsupported line (an explanation, a preamble) no longer discards the
-    whole answer: each segment is judged on its own. A segment is kept when it
-    appears verbatim in the windows, or when every component separated by a
-    comma or ' - ' appears verbatim. In the latter case the verified components
-    are kept individually, not the hybrid line. Whitespace and case are
-    normalised; paraphrase is not accepted.
+    whole answer: each segment is judged on its own. A segment is kept when
+    its WORDS appear verbatim, in order, in the windows — the separators
+    between them may differ (",", "/", "=", " e ", " + ", ...): see _norm_sep.
+    In the latter case the verified components are kept individually, not the
+    hybrid line. Whitespace and case are normalised; paraphrase is not
+    accepted: no new word may appear.
     """
-    hay = re.sub(r"\s*\+\s*", "+", " ".join(" ".join(w.split()) for w in wins).casefold())
+    hay = _norm_sep(" ".join(str(w) for w in wins))
     kept = []
     for seg in re.split(r"[\n|;]+", str(val)):
         seg = seg.strip()
-        v = re.sub(r"\s*\+\s*", "+", " ".join(seg.split()).casefold())
+        v = _norm_sep(seg)
         if not v or v in ("not found", "missing", "none", "null"):
             continue
-        if v in hay:
+        if v and v in hay:
             kept.append(seg)
             continue
-        parts = [p.strip() for p in re.split(r",| - | / | e ", seg) if p.strip()]
-        norms = [re.sub(r"\s*\+\s*", "+", " ".join(p.split()).casefold()) for p in parts]
-        if len(parts) >= 2 and all(n in hay for n in norms):
+        parts = [p.strip() for p in re.split(r",|;| / |/| = |=| - | e | and | \+ ", seg) if p.strip()]
+        norms = [_norm_sep(p) for p in parts]
+        if len(parts) >= 2 and all(n and n in hay for n in norms):
             kept.extend(parts)
     return "\n".join(kept)
 
@@ -1825,7 +1905,10 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
         # il modello decide cosa usare con contesto completo
         # Count by ACTUAL lengths, not nominal: if windows are smaller than expected,
         # more of them fit in rc.
-        wins = _pack_windows(wins, rc)
+        # B2: NIENTE _pack_windows qui. Tagliare le finestre oltre rc
+        # buttava quelle finali, dove sta il valore condizionato.
+        # _ask_windows() le divide in batch da room token: piu' chiamate
+        # solo quando serve, nessuna finestra persa.
         registry=[f"{lab} ({k}): {v}" for lab,k,v in findings if v and v.strip() and v!="NOT FOUND"]
         v,n,g=_ask_windows(client,wins,asked,question,max_tokens,temperature,room,registry,locator=locator)
         calls+=n;biggest=max(biggest,g)
@@ -1851,7 +1934,7 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
         qa = asked.lower().strip()
         if qa == _loc.lower().strip():
             continue  # identical channel already covered (with scoring) in the first pass
-        w2 = _pack_windows(_find_windows(documento, low, qa, window, max_tokens, rc, per_target, par_sep), rc)
+        w2 = _find_windows(documento, low, qa, window, max_tokens, rc, per_target, par_sep)  # B2: niente pack, le finestre vanno tutte in _ask_windows
         if not w2:
             continue
         registry2=[f"{lab} ({k}): {v}" for lab,k,v in findings if v and v.strip() and v!="NOT FOUND"]
@@ -1873,25 +1956,21 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
     righe, missing = _synth_rows(targets, found, evidence)
     not_found_count = len(missing)
 
-    # Build the synthesis prompt with explicit context
-    p = ("Extraction from the source document is already complete: each value below\n"
-         "carries the document line it came from. No other text is needed.\n\n"
-         + "ORIGINAL REQUEST (wording only, already fulfilled): " + str(question) + "\n\n"
-         + "EXTRACTED VALUES:\n" + righe + "\n\n")
-    if not_found_count > 0:
-        p += ("Note: " + str(not_found_count) + " target(s) had no clear associated value "
-              + "in the document.\n")
-    # Build explicit target list with labels
-    target_list = "\n".join(f"- N{i}: {t[1] if isinstance(t, tuple) and len(t)==2 else str(t)}" for i, t in enumerate(targets, 1))
-    
-    p += ("REQUESTED TARGETS (use these exact labels):\n" + target_list + "\n\n"
-          + "INSTRUCTIONS:\n"
-          + "1. For each requested target above, check if its value appears in EXTRACTED VALUES.\n"
-          + "2. If found, copy the value EXACTLY as shown (verbatim, no changes).\n"
-          + "3. If NOT found, mark it as MISSING.\n"
-          + "4. Do NOT create new targets, IDs, or values.\n"
-          + "5. Do NOT modify or paraphrase the extracted values.\n"
-          + "6. Answer using ONLY the extracted values, preserving exact labels and values.")
+    # Sintesi come COMPITO DI COPIA (PROBLEMA A / B3).
+    # PERCHE' il vecchio p deragliava: 6 regole con negazioni + "ORIGINAL
+    # REQUEST (wording only, already fulfilled)" + note sui mancanti, e
+    # pochissimi dati. Un 4B in una chiamata separata, senza documento,
+    # segue le ISTRUZIONI invece dei dati e risponde con meta-testo inglese.
+    # ORA: Python ha gia' i valori radicati (_fallback_synth li rende in
+    # "N1: valore / N2: MISSING"). Il modello deve solo COPIARLI, una riga
+    # per riga, senza aggiungere altro. Copiare sa farlo anche un 4B.
+    # Se deraglia lo stesso: validazione valori + formato, estrazione
+    # deterministica delle righe Nn:, e in ultimo _fallback_synth (che e'
+    # gia' la risposta corretta: nessuna perdita, mai).
+    draft = _fallback_synth(found, targets)
+    p = ("Copy the lines below EXACTLY, one per line. "
+         "Do not add any other text, explanation or greeting.\n\n"
+         + draft + "\n\nCopy now:")
     biggest = max(biggest, len(p))
     _pf = matrioska_profile(client)
     _pt = int(len(p) / _pf["chars_per_token"]) + furniture_tokens(client, [])
@@ -1900,25 +1979,31 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
     text = r.text or ""
     synth_valid, missing_vals = _validate_synth(text, found, targets)
     repair_calls = 0
+    if synth_valid and not _synth_format_ok(text, targets):
+        # Valori giusti, formato sporco (preambolo/meta-commento, oppure
+        # valori nudi senza etichette "N1: ..."): si tengono solo le righe
+        # Nn:, deterministicamente. Se non c'e' nemmeno una riga Nn: da
+        # estrarre, si usa il draft deterministico: i valori sono gli stessi,
+        # solo con le etichette rimesse. Nessuna perdita.
+        extracted = _extract_synth_lines(text, targets)
+        if extracted is not None and _validate_synth(extracted, found, targets)[0]:
+            text = extracted
+        else:
+            text = _fallback_synth(found, targets)
     if not synth_valid and missing_vals:
-        allowed = []
-        for lab in missing_vals:
-            vals = []
-            for (l, k, v) in found:
-                if l == lab:
-                    vals.extend(x.strip() for x in str(v).split("\n") if x.strip())
-            allowed.append("- " + lab + ": " + "; ".join(dict.fromkeys(vals)))
-        p2 = ("Your previous answer dropped or altered some extracted values. Rewrite the FULL answer.\n"
-              + "The ONLY allowed values (verbatim) are:\n"
-              + "\n".join(allowed) + "\n"
-              + "Copy each value EXACTLY. Do not invent, paraphrase, or wrap values in parentheses or tuples.\n"
-              + "Answer for every label listed above, one value per line.")
+        p2 = ("Copy these lines EXACTLY, one per line. "
+              "Do not add any other text.\n\n" + draft + "\n\nCopy now:")
         biggest = max(biggest, len(p2))
         r2 = client.chat_full(prompt=p2, max_tokens=synth_tokens, temperature=temperature, continua=True)
         repair_calls += 1
         text2 = r2.text or ""
         if _validate_synth(text2, found, targets)[0]:
-            text = text2
+            if _synth_format_ok(text2, targets):
+                text = text2
+            else:
+                extracted = _extract_synth_lines(text2, targets)
+                text = extracted if (extracted is not None
+                                     and _validate_synth(extracted, found, targets)[0]) else _fallback_synth(found, targets)
             synth_valid = True
         else:
             text = _fallback_synth(found, targets)
@@ -2069,7 +2154,7 @@ def prepare_matrioska_tree(document, session, tree=None, client=None,
 
 
 def _read_cap(client, msgs, tt, budget, answer, pages, cpt):
-    room = int(budget) - client._prompt_tokens(msgs, tt) - max(0, int(answer))
+    room = int(budget) - _client_prompt_tokens(client, msgs, tt, cpt) - max(0, int(answer))
     return max(1, int(room / max(1, int(pages)) * float(cpt)))
 
 

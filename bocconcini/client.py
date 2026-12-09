@@ -160,7 +160,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "5.0.1"
+__version__ = "5.0.2"
 __all__ = [
     "Chunk", "ChatReply", "ModelError", "TokenCounter", "TokenCounterLike",
     "estimate_tokens", "detect_kind", "iter_chunks", "split_text", "split_thinking", "strip_thinking",
@@ -2954,7 +2954,16 @@ class LlamaCppClient:
         fallback_q = text[-600:]
         if fused:
             head, _sep, body = text.partition("\n\n")
-            core, tail = (body or text), "\n\n[REQUEST]\n" + head
+            if not _sep:
+                # Non c'e' separatore: non e' un messaggio fuso domanda+dati,
+                # e' UNA richiesta unica. Copiarla in coda [REQUEST] la
+                # duplicherebbe e la allungherebbe (bug 5.0.1): si RIFIUTA
+                # la riduzione, come faceva HEAD. Chi chiama deve dividere
+                # il lavoro (albero / Matrioska / ask_stepwise), mai comprimere.
+                meta["reduce_skipped"] = "only the request would be reducible"
+                log.warning("fused message has no separator: refusing to duplicate it")
+                return msgs
+            core, tail = body, "\n\n[REQUEST]\n" + head
         elif question:
             core, tail = text, "\n\nRequest: " + question
         elif len(text) > 2000:
