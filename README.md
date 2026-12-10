@@ -47,7 +47,7 @@ change device or model and the equations re-derive themselves.
 
 - **Verified live:** KoboldCpp, Samsung S20 Ultra, smol-tools-4b.
 - **Implemented but NOT verified live:** llama.cpp native, Ollama, cloud.
-- 43 checks: `python test_bocconcini.py` and `python test_regressioni.py`.
+- 43 checks: `python tests/test_bocconcini.py` (31/31) and `python tests/test_regressioni.py` (12/12), plus `python tests/test_sintesi_ab.py` (25/25).
 
 ## What it does
 
@@ -75,6 +75,79 @@ Python 3.7+. **No runtime dependencies.** On PyPI.
 
     pip install bocconcini
 
+## Quickstart — one entry point, one exit point
+
+**Install**
+
+```bash
+pip install bocconcini
+```
+
+The package is `bocconcini` (the repo is `bocconcini_crunch`). Version 5.0.2
+in this repo; PyPI still has 5.0.1 — 5.0.2 is not published yet.
+
+**Entry point — `ask()`**
+
+```python
+import bocconcini as b
+
+b.ask("Rispondi con una sola parola: ok")
+# -> 'ok'   (str)
+```
+
+`ask(prompt, system="", temperature=0.7, **options) -> str` is the only
+entry point you need. It creates a default `LlamaCppClient` if you do
+not pass one, measures the real context window, refuses instead of
+silently truncating, and finishes a cut answer by tail-continuation.
+
+**Exit point — `ChatReply`**
+
+```python
+client = b.LlamaCppClient()
+reply = client.chat_full("Rispondi con una sola parola: ok")
+reply.text     # 'ok'   (str)
+reply.tokens   # 2      (int)
+reply.meta     # {'cognitive_limit': 2048, 'n_ctx': 4096,
+               #  'prompt_tokens': ..., 'prompt_tokens_real': ...}
+```
+
+`chat_full(...) -> ChatReply` is the structured exit. `ask()` is
+`chat_full()` with `.text` returned.
+
+**CLI — same entry point, from the terminal**
+
+```bash
+python3 -m bocconcini "domanda"        # -> ask()
+python3 -m bocconcini --check          # vivo / down
+python3 -m bocconcini --split file.txt # print chunks, nothing lost
+```
+
+**Server**
+
+Default base URL: `http://127.0.0.1:8082` (KoboldCpp / llama.cpp).
+Ollama and OpenAI-compatible servers are supported via
+`OpenAICompatClient`. Override with `BOCCONCINI_BASE_URL`.
+
+**Contract**
+
+- Python prepares the information, passes it to the model, the model
+  decides. No compression, no embedding, nothing is thrown away.
+- No fixed output ceiling: the budget for one turn is the free space
+  in the window. If `max_tokens` is larger than the free space, the
+  reply says so in `meta["max_tokens_crushed"]` instead of cutting silently.
+- If a prompt does not fit the cognitive window, the library raises
+  `ModelError(kind="cognitive_overflow")` instead of truncating silently.
+- If the server is down, it raises `ModelError(kind="connection")`.
+
+**Large documents: use `ask_stepwise`, not `naviga`**
+
+`ask_stepwise` finds one target per fresh context and returns lines in
+the format `N1: valore` / `N2: MISSING`. Measured live on a Samsung S20
+Ultra (smol-tools-4b, KoboldCpp, cognitive window 2048): 6/6 needles in
+a 65,333-character document (~20,417 tokens, 10x the window) in 331.9 s,
+`ungrounded=0`, `synth_valid=True`. `naviga()` is exploratory: last live
+measure on large documents was 1/6, not retested after the 5.0.2 fixes.
+
 
 
 ## First result — no model, no server
@@ -89,15 +162,8 @@ in 42 min, on a Samsung S20 Ultra with a 4B model.
 
 Reproduce it:
 
-    python benchmark_tank.py --no-model   # scan only, no server, milliseconds
-    python benchmark_tank.py              # scan + one model call
-
-Exits 1 if a needle is missed.
-
-Reproduce it:
-
-    python benchmark_tank.py --no-model   # scan only, no server, milliseconds
-    python benchmark_tank.py              # scan + one model call
+    python tests/benchmark_tank.py --no-model   # scan only, no server, milliseconds
+    python tests/benchmark_tank.py              # scan + one model call
 
 Exits 1 if a needle is missed.
 
@@ -105,9 +171,8 @@ Exits 1 if a needle is missed.
 
 Needs a running llama.cpp / KoboldCpp server. **Verified live: KoboldCpp only.**
 
-    from bocconcini import LlamaCppClient
-    cl = LlamaCppClient("http://127.0.0.1:5001")
-    print(cl.chat("Answer with one word: ok"))
+    import bocconcini as b
+    print(b.ask("Answer with one word: ok"))   # default server http://127.0.0.1:8082
 
 Ollama and OpenAI-compatible cloud paths are implemented but **not verified live**.
 ## Finding facts without blind compression

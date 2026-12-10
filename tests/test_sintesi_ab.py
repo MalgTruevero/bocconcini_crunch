@@ -3,7 +3,7 @@
 Verifica: B1 separatori, B2 finestre tardive non perse, A sintesi che non deraglia.
 """
 import sys, pathlib, re
-sys.path.insert(0, str(pathlib.Path(__file__).parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import bocconcini as b
 from bocconcini.memory import _grounded_value, _norm_sep, ask_stepwise
 

@@ -654,12 +654,12 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
     # Effective max_tokens: from measured cognitive window, not a fixed ceiling.
     # Per-turn cap = cog // 8 so a single step never eats the whole context.
     def _eff_max(prompt_tokens: int, is_final: bool) -> int:
-        if max_tokens is not None:
-            return int(max_tokens)
         ref = cog if cog else budget
         margin = int(ovh * 2)
         residual = ref - int(prompt_tokens) - margin
         cap = max(200, ref // 8) if not is_final else max(200, ref // 4)
+        if max_tokens is not None:
+            cap = min(cap, int(max_tokens))
         return max(200, min(residual, cap))
     roots = tree.index(session).get("nodes") or []
     focus = None
@@ -1376,13 +1376,9 @@ def _ask_windows(client,wins,tg,question,max_tokens,temperature,room,registry=No
             p = (registry_section + _orig(tg, question)
                             + "VERBATIM EXCERPTS (from the document):\n"
                             + "\n".join("- " + w for w in batch) + "\n\n"
-                            + (_lit(tg) if _is_literal(tg) else ("Find the SPECIFIC value for '" + str(tg) + "' in the excerpts above. "
-                            + "The excerpts were selected because they concern the target; wording may differ (paraphrase, identifiers, underscores). The value is typically a code, number, date, name, or status "
-                            + "associated with '" + str(tg) + "'. "))
-                            + ("This target was located by the marker '" + str(locator) + "'; the excerpt containing that marker holds the complete specification that answers the target; every exact value in that specification is part of the answer. " if locator and str(locator) != str(tg) else "")
-                            + "Copy the exact text character by character. Do not paraphrase or invent.\n"
-                            + "If you cannot find a clear value for '" + str(tg) + "', reply exactly: NOT FOUND\n"
-                            + "Copy EVERY value that answers the target, one per line (no explanation, no preamble, no quotes).")
+                            + (_lit(tg) if _is_literal(tg) else ("Find the SPECIFIC value for '" + str(tg) + "' in the excerpts. "))
+                            + ("The excerpt containing the marker '" + str(locator) + "' holds the complete specification; every exact value in it is part of the answer. " if locator and str(locator) != str(tg) else "")
+                            + "Copy exact text. If none, reply NOT FOUND. One value per line.")
 
             biggest = max(biggest, len(p))
             r = client.chat_full(prompt=p, max_tokens=max_tokens,
@@ -1975,10 +1971,16 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
     _pf = matrioska_profile(client)
     _pt = int(len(p) / _pf["chars_per_token"]) + furniture_tokens(client, [])
     synth_tokens = max(1, min(_pf["answer_tokens"], _pf["usable_budget"] - _pt))
-    r = client.chat_full(prompt=p, max_tokens=synth_tokens, temperature=temperature, continua=True)
-    text = r.text or ""
-    synth_valid, missing_vals = _validate_synth(text, found, targets)
+    _draft_tokens = int(len(draft) / _pf["chars_per_token"]) + 1
     repair_calls = 0
+    if synth_tokens < _draft_tokens:
+        text = draft
+        synth_valid, missing_vals, synth_call = True, [], 0
+    else:
+        r = client.chat_full(prompt=p, max_tokens=synth_tokens, temperature=temperature, continua=True)
+        text = r.text or ""
+        synth_valid, missing_vals = _validate_synth(text, found, targets)
+        synth_call = 1
     if synth_valid and not _synth_format_ok(text, targets):
         # Valori giusti, formato sporco (preambolo/meta-commento, oppure
         # valori nudi senza etichette "N1: ..."): si tengono solo le righe
@@ -2012,7 +2014,7 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
         text = _fallback_synth(found, targets)
         synth_valid = True
     return {"text": text, "meta": {"targets": list(targets), "label_map": {f"N{i}": t for i, t in enumerate(targets, 1)}, "findings": findings,
-                                    "sub_calls": calls + 1 + repair_calls, "biggest_prompt_chars": biggest,
+                                    "sub_calls": calls + synth_call + repair_calls, "biggest_prompt_chars": biggest,
                                     "found_count": len(found), "not_found_count": not_found_count, "ungrounded_count": len(ungrounded), "synth_tokens": synth_tokens, "supplement_calls": supp, "repair_calls": repair_calls, "synth_valid": synth_valid}}
 
 

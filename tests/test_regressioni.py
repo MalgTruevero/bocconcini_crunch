@@ -1,6 +1,6 @@
 import sys, pathlib, tempfile, json
 from collections import Counter
-sys.path.insert(0, str(pathlib.Path(__file__).parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import bocconcini as b
 import bocconcini as t
 

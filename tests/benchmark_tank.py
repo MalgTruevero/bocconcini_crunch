@@ -6,7 +6,7 @@
 Esce con 1 se la scansione perde un ago o se il modello risponde sbagliato.
 """
 import sys, time, pathlib
-sys.path.insert(0, str(pathlib.Path(__file__).parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import bocconcini as b
 from bocconcini import trova_fatti
 

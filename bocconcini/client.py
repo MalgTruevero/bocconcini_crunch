@@ -215,7 +215,7 @@ DEFAULT_BASE_URL = os.environ.get("BOCCONCINI_BASE_URL", "http://127.0.0.1:8082"
 FALLBACK_N_CTX = 4096
 CTX_MARGIN = 0.92              # fraction of n_ctx we are willing to fill
 MIN_OUT_TOKENS = 64            # below this free space a prompt "does not fit"
-ABS_MAX_TURN_TOKENS = 8192     # default cap for ONE generation turn
+ABS_MAX_TURN_TOKENS = 8192     # kept for compatibility; plan_budget() no longer caps to it (5.0.2)
 DEFAULT_MAX_TOTAL_TOKENS = 32768
 DEFAULT_MAX_TURNS = 8
 MAX_OUTPUT_CHARS = 400_000
@@ -1015,16 +1015,19 @@ def plan_budget(n_ctx: int, prompt_tokens: int, *, max_tokens: Optional[int] = N
                 margin: float = CTX_MARGIN) -> Dict[str, Any]:
     """Output budget for ONE generation turn.
 
-    The budget is the free space in the context window (capped by ``max_tokens`` or
-    ABS_MAX_TURN_TOKENS). Speed only matters when you ask for ``target_seconds``.
+    The budget is the free space in the context window (capped only by
+    ``max_tokens`` when you pass it, or by ``target_seconds`` when you ask
+    for a time budget). There is no fixed ceiling: a request that fits the
+    window is never cut to an arbitrary number of tokens. If ``max_tokens``
+    is larger than the free space, the caller sees it in ``crushed``.
     """
     usable = int(n_ctx * margin)
     free = usable - int(prompt_tokens)
-    out = int(max_tokens) if max_tokens else min(max(free, 0), ABS_MAX_TURN_TOKENS)
+    out = int(max_tokens) if max_tokens else max(free, 0)
     if not max_tokens and target_seconds and tps and tps > 0:
         out = min(out, max(256, int(tps * target_seconds)))
     out = max(0, min(out, free))
-    return {"usable": usable, "free": free, "max_out": out, "fits": free >= MIN_OUT_TOKENS}
+    return {"usable": usable, "free": free, "max_out": out, "fits": free >= MIN_OUT_TOKENS, "requested": int(max_tokens) if max_tokens else None, "crushed": bool(max_tokens) and int(max_tokens) > free}
 
 
 def calcola_timeout_adattivo(prompt_tokens: int = 0, max_tokens: int = 512, temp: Optional[float] = None,
@@ -2614,7 +2617,7 @@ class LlamaCppClient:
                   tool_choice: Any, meta: Dict[str, Any]) -> ChatReply:
         ptoks = self._prompt_tokens(msgs, tools_tokens)
         plan = self._plan(c, n_ctx, ptoks)
-        meta.update({"prompt_tokens": ptoks, "max_out": plan["max_out"]})
+        meta.update({"prompt_tokens": ptoks, "max_out": plan["max_out"], "max_tokens_requested": plan.get("requested"), "max_tokens_crushed": plan.get("crushed", False)})
         reply = self._turn_once(c, msgs, plan["max_out"], c.thinking, tool_choice, c.on_partial, ptoks, c.tools)
         if reply.meta.get("prompt_truncated"):
             meta["prompt_truncated"] = True
@@ -2622,14 +2625,14 @@ class LlamaCppClient:
             return reply
         # (a) the budget was eaten by reasoning: nothing to show -> retry once, thinking off, more room
         if not reply.text and not reply.tool_calls and reply.finish_reason == "length":
-            out = min(plan["free"], max(plan["max_out"] * 2, 1024))
+            out = max(0, plan["free"])
             if out > plan["max_out"] or c.thinking is not False:
                 log.warning("reasoning used the whole budget (%d tokens): retrying with thinking off", plan["max_out"])
                 meta["thinking_retry"] = True
                 reply = self._turn_once(c, msgs, out, False, tool_choice, c.on_partial, ptoks, c.tools)
         # (b) a tool call cut in the middle of its JSON arguments: retry with a bigger budget
         elif reply.tool_calls and reply.finish_reason == "length" and not _args_valid(reply.tool_calls):
-            out = min(plan["free"], plan["max_out"] * 2)
+            out = max(0, plan["free"])
             if out > plan["max_out"]:
                 log.warning("tool call truncated: retrying with %d tokens", out)
                 meta["tool_retry"] = True

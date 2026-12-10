@@ -4,7 +4,7 @@ Verifica dal vivo i fix B1/B2/A: valori condizionati con separatori diversi,
 finestre tardive, sintesi con dati parziali. Timeout esterno 900s.
 """
 import sys, pathlib, time
-sys.path.insert(0, str(pathlib.Path(__file__).parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import bocconcini as b
 from test_6_aghi_python import build_python_book, NEEDLES, check_found
 

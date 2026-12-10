@@ -1,6 +1,6 @@
 """Verifica le garanzie di bocconcini. Nessun server, gira in un secondo."""
 import sys, pathlib, json
-sys.path.insert(0, str(pathlib.Path(__file__).parent))  # la libreria e' qui, nel repo
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # la libreria e' qui, nel repo
 import bocconcini as b
 
 fails = []

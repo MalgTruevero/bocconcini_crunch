@@ -4,7 +4,7 @@ uno trovato (N1) e uno mancante (N2) — lo scenario esatto del PROBLEMA A.
 Niente test lunghi: una sola chiamata ask_stepwise, timeout esterno 150s.
 """
 import sys, pathlib, time
-sys.path.insert(0, str(pathlib.Path(__file__).parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import bocconcini as b
 
 doc = "Il codice della chiave e' TARD-1234. Il secondo codice non compare in questo testo.\n"
