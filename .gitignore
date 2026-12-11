@@ -4,3 +4,4 @@ __pycache__/
 *.corrupt.json
 spill/
 bocconcini_docs.py
+trash/
