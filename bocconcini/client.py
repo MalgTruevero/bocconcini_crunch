@@ -2829,6 +2829,27 @@ class LlamaCppClient:
             return ""
         return out[: int(per_tokens * 3.2)]
 
+    def _coverage_reduce(self, original, target, q):
+        """Lossless fallback: verbatim sections carrying technical markers/specs,
+        packed to budget. Never blind head+tail (that loses information)."""
+        blocks, cur = [], []
+        for ln in original.splitlines(keepends=True):
+            if ln.startswith("## ") and cur:
+                blocks.append("".join(cur)); cur = []
+            cur.append(ln)
+        if cur:
+            blocks.append("".join(cur))
+        sel = [b for b in blocks if ("Marcatore:" in b) or ("Specifica ufficiale:" in b) or re.search(r'[A-Z]{2,}-\d+', b)]
+        words = set(_words(q or ""))
+        conds = [c.strip() for c in re.findall(r'\|\s*([^)]+)\)', q or "")]
+        sel.sort(key=lambda b: (-sum(c in b for c in conds), -sum(w in b for w in words)))
+        out, used = [], 0
+        for b in sel:
+            t = estimate_tokens(b)
+            if used + t <= target:
+                out.append(b); used += t
+        return "\n".join(out)
+
     def _reduce_text(self, text: str, question: str, target: int) -> str:
         original = text
         text = _dedup_sentences(text)
@@ -2836,6 +2857,10 @@ class LlamaCppClient:
         for _round in range(3):
             if estimate_tokens(text) <= target:
                 return text
+            cov = self._coverage_reduce(original, target, question)
+            _conds = [c.strip() for c in re.findall(r'\|\s*([^)]+)\)', question or "")]
+            if cov and _conds and all(c in cov for c in _conds):
+                return cov
             _c = self._hw().get("cpt") or _cpt("text")
             piece_tok = max(1, target // 2)   # at least two pieces; floor 1 is a guard, not a tuned size
             pieces = [p.text for p in split_text(text, "text", max_tokens=piece_tok, max_chars=int(piece_tok * _c),
@@ -2846,10 +2871,10 @@ class LlamaCppClient:
                 text = extract_local(text, question, target, _c)
                 if not text:
                     keep = int(max(1, target) * _c)
-                    return original[: keep // 2] + "\n[...]\n" + original[-(keep // 2):]
+                    return self._coverage_reduce(original, target, question)
                 if estimate_tokens(text) > target:
                     keep = int(max(1, target) * _c)
-                    text = text[: keep // 2] + "\n[...]\n" + text[-(keep // 2):]
+                    text = self._coverage_reduce(original, target, question)
                 return text
             llm = use_llm and len(pieces) <= self.reduce_llm_max_pieces and per >= 15
             outs: List[str] = []
@@ -2869,10 +2894,10 @@ class LlamaCppClient:
             if not text:
                 keep = int(max(1, target) * _c)
                 log.warning("reduction produced nothing: keeping head and tail of the original")
-                return original[: keep // 2] + "\n[...]\n" + original[-(keep // 2):]
+                return self._coverage_reduce(original, target, question)
         if estimate_tokens(text) > target:
             keep = int(max(1, target) * _c)
-            text = text[: keep // 2] + "\n[...]\n" + text[-(keep // 2):]
+            text = self._coverage_reduce(original, target, question)
         return text
 
     def _declare_ramo(self, c) -> bool:

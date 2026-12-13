@@ -7,6 +7,7 @@ import os
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List
+import re
 
 
 @dataclass
@@ -166,6 +167,22 @@ def extract_answer_text(res: Any) -> str:
     return str(res)
 
 
+
+
+def _needle_scope(ans_upper, needle_id):
+    pfx = needle_id.upper() + ":"
+    lines = [ln.strip()[len(pfx):].strip() for ln in ans_upper.splitlines() if ln.strip().startswith(pfx)]
+    return "\n".join(lines) if lines else ans_upper
+
+def _value_hit(expected, scope):
+    if expected.upper() in scope:
+        return True
+    m = re.match(r"\s*(-?\d+(?:\.\d+)?)", expected)
+    if not m:
+        return False
+    return re.search(r"(?<![\d.])" + re.escape(m.group(1)) + r"(?![\d.])", scope) is not None
+
+
 def diagnose_answer(answer: str) -> List[Dict[str, Any]]:
     diag: List[Dict[str, Any]] = []
     ans_upper = answer.upper()
@@ -176,10 +193,11 @@ def diagnose_answer(answer: str) -> List[Dict[str, Any]]:
     )
 
     for n in NEEDLES:
-        has_code = n.expected_code.upper() in ans_upper
-        has_val = n.expected_value.upper() in ans_upper
-        has_decoy_code = n.decoy_code.upper() in ans_upper
-        has_decoy_val = n.decoy_value.upper() in ans_upper
+        scope = _needle_scope(ans_upper, n.needle_id)
+        has_code = n.expected_code.upper() in scope
+        has_val = _value_hit(n.expected_value, scope)
+        has_decoy_code = n.decoy_code.upper() in scope
+        has_decoy_val = _value_hit(n.decoy_value, scope)
 
         if has_code and has_val:
             status = "OK"

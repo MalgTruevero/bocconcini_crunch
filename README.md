@@ -1,199 +1,260 @@
 # bocconcini
 
-[![tests](https://github.com/MalgTruevero/bocconcini_crunch/actions/workflows/tests.yml/badge.svg)](https://github.com/MalgTruevero/bocconcini_crunch/actions/workflows/tests.yml)
+**Small bites for small models.**
 
-**Use it for:** documents and prompts on local LLMs with a genuinely
-small context - Android/Termux, Raspberry Pi, old laptops, air-gapped machines.
+A zero-dependency Python library for local LLMs with a genuinely small
+usable context window — Android/Termux, Raspberry Pi, old laptops,
+air-gapped machines.
 
-**Zero runtime dependencies.** A Python client for local LLMs whose *usable*
-window is smaller than the advertised one. Born on a Samsung S20 Ultra in
-Termux, built to never lie about what it did.
+> A child wants to eat an enormous cake. He has a small mouth: the cake
+> does not fit, and if you force it in all at once, he chokes. The answer
+> is to feed it in *bocconcini* — small bites. That is the whole idea.
+> ([STORIA.md](STORIA.md) tells the story.)
 
-## The problem
+## The problem, in plain words
 
-A local model advertises 8k context but stops understanding around 2k. Long
-documents get silently truncated, compressed into summaries that delete the
-answer, or split in the middle of a string. You ask for a code buried in a log
-and the model invents one - because the pipeline removed it before the model
-ever saw it.
+A local model may advertise an 8k context window but stop understanding
+around 2k. When a document is too long, most pipelines do one of three
+things, all silently:
+
+1. **Truncate** it — the middle or the end disappears.
+2. **Compress** it into a summary — and the summary deletes the exact code
+   or number you were looking for.
+3. **Split** it in the middle of a string or a word.
+
+Then you ask for a code buried in the document and the model invents one —
+because the pipeline removed it before the model ever saw it. The model
+gets blamed for a lie the pipeline told.
 
 bocconcini fixes the pipeline, not the model:
 
-- **Measures the real usable window** instead of trusting the advertised one.
-- **Refuses instead of silently degrading** - no quiet loss of the middle.
-- **Scans long documents deterministically**, then sends the model only the
-  sentences that matter.
+- After a **one-time calibration on your own configuration**, it knows
+  the window your model really understands (the *cognitive window*) and
+  how fast your device is, and sizes every bite accordingly. It was born
+  on a Samsung S20 Ultra, but no number from that phone is copied into
+  your setup: bocconcini is modular and **self-adapts to the machine and
+  model it runs on** — if you calibrate it.
+- It **prepares the information without throwing anything away**: Python
+  reads everything, the model sees small verbatim pieces, one task at a
+  time, and decides.
+- When something cannot be done honestly, it **refuses or says so** in the
+  result metadata — never a silent degradation.
 
-Why "bocconcini"? A child, a huge cake, a small mouth: [STORIA.md](STORIA.md).
-Italian edition: [README.it.md](README.it.md).
+No compression. No embeddings required. No runtime dependencies.
+Python 3.7+.
 
-## Matrioska: needles far beyond the window
-`ask_stepwise` finds facts in documents far larger than the cognitive window:
-Python searches the whole text and keeps every finding; the model sees only
-small verbatim windows, one target per fresh context. Nothing is evicted.
-- Measured live (smol-tools-4b, Samsung S20 Ultra): real Python tutorial,
-  131,313 chars = 10x the 4,096-token context; 6/6 needles, 7 sub-calls,
-  largest prompt 676 chars.
-- Paraphrase-tolerant search and extraction (no verbatim match required).
-- Per-target window cap derived from term frequency: frequent words do not
-  explode the call count.
+## Who this is for — and who it is not for
 
-## Adapts to device and model
-`matrioska_profile` derives windows, budgets and answer room from measured
-`n_ctx`, cognitive window and hardware. No fixed caps tuned on one device:
-change device or model and the equations re-derive themselves.
+**For you if:** you run a small model locally (llama.cpp, KoboldCpp,
+Ollama), on modest hardware, and you cannot afford to lose exact values —
+codes, IDs, measurements, log lines — inside long documents. Or you want
+a library you can read entirely, with nothing to install besides Python.
 
-## Verification status
-
-- **Verified live:** KoboldCpp, Samsung S20 Ultra, smol-tools-4b.
-- **Implemented but NOT verified live:** llama.cpp native, Ollama, cloud.
-- 43 checks: `python tests/test_bocconcini.py` (31/31) and `python tests/test_regressioni.py` (12/12), plus `python tests/test_sintesi_ab.py` (25/25).
-
-## What it does
-
-- Chunks text / Python / JSON, never inside a string or an escape sequence.
-- Output budget from the context window, not from generation speed.
-- **Lossless spill:** in a loop, oversized content goes to disk and the prompt
-  keeps only a one-line index with its address. Nothing is deleted; the model
-  reopens a branch by id and gets byte-identical content. `pin: True` keeps a
-  message inline at any size.
-- **Cognitive window:** `client.calibra()` measures how much the model actually
-  understands, not how much the server can hold. Only a passed probe is stored.
-- Detects silent prompt truncation, and only near the window: far from it a
-  shortfall is our own estimate, not a cut.
-- Continues answers cut by the token limit, stitching without duplicates.
-- Disk-backed tree: `DocTree`, `naviga`, `albero_codice` (lossless AST partition).
-- `trova_fatti`: deterministic scan for codes / IDs / measurements / keys,
-  each with its surrounding sentence.
-
-Some public names are Italian (`trova_fatti`, `contesto`, `invia_adattivo`).
-They are kept as-is for compatibility.
+**Not for you if:** you need PDF/Office parsing, semantic search over a
+large collection with embeddings, or a big agent framework with every
+integration. LangChain, LlamaIndex and llmware do those things better.
+bocconcini does one job: honest preparation of information for a small
+local model.
 
 ## Install
-
-Python 3.7+. **No runtime dependencies.** On PyPI.
-
-    pip install bocconcini
-
-## Quickstart — one entry point, one exit point
-
-**Install**
 
 ```bash
 pip install bocconcini
 ```
 
-The package is `bocconcini` (the repo is `bocconcini_crunch`). Version 5.0.2
-in this repo; PyPI still has 5.0.1 — 5.0.2 is not published yet.
+That is all. There is nothing else to install: zero runtime dependencies.
 
-**Entry point — `ask()`**
+## First try — no model, no server
+
+You can see the idea working before running any model. `trova_fatti`
+("find facts") reads every character of a document and returns codes, IDs
+and measurements with the sentence around them. No model call, no
+compression:
+
+```python
+from bocconcini import trova_fatti
+
+doc = "filler " * 4000 + "The unlock code is ALFA-1." + "filler " * 4000
+print(trova_fatti(doc))
+```
+
+Python reads everything; nothing is summarized away. On the reference
+phone (Samsung S20 Ultra, 4B model), this mechanism found 4/4 hidden codes
+in 52 seconds where blind compression found 0/4 in 42 minutes.
+
+## Step 0 — Calibrate once, on your configuration
+
+**Do not skip this.** bocconcini does not guess how big a bite your model
+can chew. It measures it, once, on your device, with your model and your
+server settings:
 
 ```python
 import bocconcini as b
 
-b.ask("Rispondi con una sola parola: ok")
-# -> 'ok'   (str)
+client = b.LlamaCppClient()      # your local server
+print(client.calibra())          # e.g. 2048 — the window it really understands
 ```
 
-`ask(prompt, system="", temperature=0.7, **options) -> str` is the only
-entry point you need. It creates a default `LlamaCppClient` if you do
-not pass one, measures the real context window, refuses instead of
-silently truncating, and finishes a cut answer by tail-continuation.
+Calibration sends the model needle-in-the-middle probes of growing size
+and records the largest size it actually passed, plus timing probes that
+measure your device's real speed. It takes minutes on a phone. That is
+the one-time cost.
 
-**Exit point — `ChatReply`**
+Afterwards the result is **saved on disk, keyed to that model and context
+size**, and every later run reads it back: chunk sizes, prompt budgets,
+timeouts and Matrioska windows are computed from *your* measurements, so
+the bites are optimal for *your* device — a Raspberry Pi, an old laptop
+and a gaming PC each get their own numbers. Re-run `calibra()` only when
+you change model, context size, or hardware. If you already know your
+limit, set it by hand with `cognitive_limit=` or the
+`BOCCONCINI_COGNITIVE_LIMIT` environment variable.
+
+**If you never calibrate, it is a mess** — and the library will not hide
+it: with no measurement it can only trust the nominal window, so prompts
+may be far larger than the model understands. The server accepts them,
+no error is raised, and the answers quietly get wrong. Calibration is
+never started implicitly, because it costs minutes: you run it once, on
+purpose, and then bocconcini adapts itself to your configuration.
+
+## Talking to a model — one way in, one way out
+
+bocconcini has **one entry point** and **one exit point**. Learn these two
+and you know the library.
+
+### In: `ask()`
 
 ```python
-client = b.LlamaCppClient()
-reply = client.chat_full("Rispondi con una sola parola: ok")
-reply.text     # 'ok'   (str)
-reply.tokens   # 2      (int)
-reply.meta     # {'cognitive_limit': 2048, 'n_ctx': 4096,
-               #  'prompt_tokens': ..., 'prompt_tokens_real': ...}
+import bocconcini as b
+
+print(b.ask("Answer with one word: ok"))
+# -> 'ok'
 ```
 
-`chat_full(...) -> ChatReply` is the structured exit. `ask()` is
-`chat_full()` with `.text` returned.
+`ask()` connects to your local server (default `http://127.0.0.1:8082`,
+KoboldCpp / llama.cpp), works inside the calibrated window from Step 0,
+refuses instead of silently truncating, and completes an answer that was
+cut by the token limit. It returns a plain string.
 
-**CLI — same entry point, from the terminal**
+From the terminal, the same entry point:
 
 ```bash
-python3 -m bocconcini "domanda"        # -> ask()
-python3 -m bocconcini --check          # vivo / down
-python3 -m bocconcini --split file.txt # print chunks, nothing lost
+python3 -m bocconcini "your question"     # ask()
+python3 -m bocconcini --check             # is the server alive?
+python3 -m bocconcini --split file.txt    # print chunks, nothing lost
 ```
 
-**Server**
+### Out: `ChatReply`
+
+When you want to know *what really happened* — how big the measured
+window was, how many tokens were really sent, whether anything was cut —
+use the structured exit:
+
+```python
+import bocconcini as b
+
+client = b.LlamaCppClient()
+reply = client.chat_full("Answer with one word: ok")
+
+print(reply.text)    # 'ok'          the answer
+print(reply.tokens)  # 2             tokens generated
+print(reply.meta)    # {'cognitive_limit': 2048, 'n_ctx': 4096, ...}
+```
+
+`ask()` is simply `chat_full()` with `.text` returned. The `meta`
+dictionary is the honesty report: measured cognitive window, real prompt
+tokens, and explicit flags such as `meta["max_tokens_crushed"]` (you asked
+for more output than the window allows) or `meta["truncated"]`. Nothing
+is hidden.
+
+## Big documents: Matrioska (`ask_stepwise`)
+
+This is the heart of the library. A document can be ten times larger than
+the window the model understands. Instead of compressing it, Matrioska
+works like the nesting dolls it is named after:
+
+1. Python searches the **whole** document for each thing you want to find.
+2. The model sees only **small verbatim windows** around the candidates,
+   **one target at a time**, each in a fresh context — it never has to
+   remember what it already did.
+3. The findings accumulate **outside** the model, in Python, so nothing
+   is ever evicted.
+
+```python
+import bocconcini as b
+
+client = b.LlamaCppClient()
+result = b.ask_stepwise(
+    client,
+    documento=long_text,                 # far larger than the window
+    question="Report the exact code and value for each case.",
+    targets=[
+        ("request limit", "request limit for enterprise clients: code and value"),
+        ("rollback timeout", "rollback timeout on replicated shards: code and value"),
+    ],
+)
+print(result["text"])   # one line per target: N1: ... / N2: MISSING
+print(result["meta"])   # found_count, ungrounded_count, sub_calls
+```
+
+Measured live on a Samsung S20 Ultra (smol-tools-4b via KoboldCpp,
+cognitive window 2048): 6/6 needles in a 65,333-character document
+(~20,417 tokens, 10x the window), 7 sub-calls, largest prompt 676
+characters, nothing invented (`ungrounded=0`).
+
+Use `ask_stepwise` for large documents. The older `naviga()` tree
+navigation is exploratory: its last live measure on large documents was
+1/6. It is kept for experiments, not recommended.
+
+## The other pieces, briefly
+
+- **Chunking that respects structure** — `split_text` / `iter_chunks`
+  split text, Python and JSON without ever cutting inside a string or an
+  escape sequence. Chunks carry their exact position in the source.
+- **Calibration profile** — only a passed probe is stored, with no
+  expiry: it is a property of your model and configuration, not of the
+  moment. Budgets are derived from those measurements, with no fixed
+  ceilings tuned on one device.
+- **Lossless spill** — in a conversation loop, oversized content goes to
+  disk and the prompt keeps a one-line index with its address. The model
+  reopens a branch by id and gets byte-identical content. `pin: True`
+  keeps a message inline at any size.
+- **Document tree** — `DocTree`, `albero_codice` (lossless AST partition
+  of Python code), `prepara_albero_ricco` for structured navigation.
+- **Honest errors** — if a prompt does not fit the cognitive window, you
+  get `ModelError(kind="cognitive_overflow")`, not a silent cut. If the
+  server is down, `ModelError(kind="connection")`.
+
+Some public names are Italian (`trova_fatti`, `contesto`,
+`invia_adattivo`). They are kept as-is: they are where the library comes
+from.
+
+## Servers
 
 Default base URL: `http://127.0.0.1:8082` (KoboldCpp / llama.cpp).
-Ollama and OpenAI-compatible servers are supported via
-`OpenAICompatClient`. Override with `BOCCONCINI_BASE_URL`.
+Override with the `BOCCONCINI_BASE_URL` environment variable. Ollama and
+OpenAI-compatible servers go through `OpenAICompatClient`.
 
-**Contract**
+**Verification status, honestly:** verified live only with KoboldCpp on a
+Samsung S20 Ultra with smol-tools-4b. llama.cpp native, Ollama and cloud
+paths are implemented but **not verified live**. Independent tests on
+other configurations are exactly what this project needs most.
 
-- Python prepares the information, passes it to the model, the model
-  decides. No compression, no embedding, nothing is thrown away.
-- No fixed output ceiling: the budget for one turn is the free space
-  in the window. If `max_tokens` is larger than the free space, the
-  reply says so in `meta["max_tokens_crushed"]` instead of cutting silently.
-- If a prompt does not fit the cognitive window, the library raises
-  `ModelError(kind="cognitive_overflow")` instead of truncating silently.
-- If the server is down, it raises `ModelError(kind="connection")`.
+## Tests
 
-**Large documents: use `ask_stepwise`, not `naviga`**
+```bash
+python tests/test_bocconcini.py      # 31/31
+python tests/test_regressioni.py     # 12/12
+python tests/test_sintesi_ab.py      # 25/25
+python tests/benchmark_tank.py --no-model   # scan only, milliseconds
+```
 
-`ask_stepwise` finds one target per fresh context and returns lines in
-the format `N1: valore` / `N2: MISSING`. Measured live on a Samsung S20
-Ultra (smol-tools-4b, KoboldCpp, cognitive window 2048): 6/6 needles in
-a 65,333-character document (~20,417 tokens, 10x the window) in 331.9 s,
-`ungrounded=0`, `synth_valid=True`. `naviga()` is exploratory: last live
-measure on large documents was 1/6, not retested after the 5.0.2 fixes.
+## License and name
 
+MIT. Use it, copy it, build on it.
 
+"BOCCONCINI" reads like mozzarella to an English speaker. It is not: it
+means *small bites*. Keeping the name and the story ([STORIA.md](STORIA.md))
+when you fork and republish is a courtesy, not a licence requirement.
 
-## First result — no model, no server
-
-    from bocconcini import trova_fatti
-    doc = "filler " * 4000 + "The unlock code is ALFA-1." + "filler " * 4000
-    print(trova_fatti(doc))
-
-Python reads every character and returns the code with its sentence. This is the
-mechanism that found 4/4 hidden codes in 52 s where blind compression found 0/4
-in 42 min, on a Samsung S20 Ultra with a 4B model.
-
-Reproduce it:
-
-    python tests/benchmark_tank.py --no-model   # scan only, no server, milliseconds
-    python tests/benchmark_tank.py              # scan + one model call
-
-Exits 1 if a needle is missed.
-
-## With a local server
-
-Needs a running llama.cpp / KoboldCpp server. **Verified live: KoboldCpp only.**
-
-    import bocconcini as b
-    print(b.ask("Answer with one word: ok"))   # default server http://127.0.0.1:8082
-
-Ollama and OpenAI-compatible cloud paths are implemented but **not verified live**.
-## Finding facts without blind compression
-
-    from bocconcini import trova_fatti
-    facts = trova_fatti(document)      # reads every character, no model call
-    context = "\n".join(f["contesto"] for f in facts)
-
-Measured on the reference phone, 4 codes hidden in 32,000 characters:
-blind compression 0/4 in 2562 s; trova_fatti 4/4 in 52 s,
-~265 prompt tokens instead of ~10923.
-
-`auto_reduce=True` is **lossy**: it can discard the middle of a document.
-To find facts, use `trova_fatti` or explicit chunking.
-
-## License
-
-MIT. Keeping the name and the story is a courtesy, not a requirement.
-
-## The name
-
-"BOCCONCINI" reads like mozzarella to an English speaker. It is not: it means
-small bites. If you fork and republish, please carry STORIA.md along — a
-courtesy, not a licence requirement.
+The package on PyPI is `bocconcini`; the repository is `bocconcini_crunch`.
+Italian edition: [README.it.md](README.it.md).

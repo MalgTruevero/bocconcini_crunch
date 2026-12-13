@@ -1366,25 +1366,66 @@ def _lit(tg):
 def _orig(tg, question):
     return "" if _is_literal(tg) else "ORIGINAL REQUEST: " + str(question) + "\n\n"
 
+def _schema_for(tg, wins):
+    """Output schema derived from real data: keys declared by the window (ident=)
+    intersected with fields named in the target tail. No hardcoded field names."""
+    t = str(tg)
+    tail = t.rsplit(':', 1)[-1] if ':' in t else t
+    for sep in (' e ', ',', ' and ', '&'):
+        tail = tail.replace(sep, '|')
+    want = [x.strip() for x in tail.split('|') if x.strip()]
+    body = "\n".join(wins)
+    have = []
+    for idx, ch in enumerate(body):
+        if ch == '=':
+            j = idx - 1
+            while j >= 0 and (body[j].isalnum() or body[j] == '_'):
+                j -= 1
+            k = body[j+1:idx]
+            if k and (k[0].isalpha() or k[0] == '_') and k not in have:
+                have.append(k)
+    if [w.lower() for w in want] in (["valore esatto"], ["exact value"], ["valore"], ["value"]):
+        return ("Reply with the exact value only, one line, format:\n"
+                "valore: <exact value>\n")
+    keys = [k for k in have if k in want] or want or have or ['value']
+    lines = "\n".join(f"{k}: <{k.upper()}>" for k in keys)
+    if len(keys) == 2:
+        head = "Extract BOTH '" + keys[0] + "' and '" + keys[1] + "' for '" + t + "' from the excerpts. "
+    else:
+        head = "Extract ALL requested fields (" + ", ".join(keys) + ") for '" + t + "' from the excerpts. "
+    return head + "Format strictly as:\n" + lines + "\n"
+
+
 def _ask_windows(client,wins,tg,question,max_tokens,temperature,room,registry=None,locator=None):
     out,calls,biggest=[],0,0
     for batch in _fit_batches(wins,room):
-            if registry:
+            if False and registry:
                 registry_section="ALREADY EXTRACTED VALUES (for context):\n"+"\n".join("- "+r for r in registry)+"\n\n"
             else:
                 registry_section=""
-            p = (registry_section + _orig(tg, question)
+            p = (registry_section + _orig(tg, str(tg))
                             + "VERBATIM EXCERPTS (from the document):\n"
                             + "\n".join("- " + w for w in batch) + "\n\n"
-                            + (_lit(tg) if _is_literal(tg) else ("Find the SPECIFIC value for '" + str(tg) + "' in the excerpts. "))
-                            + ("The excerpt containing the marker '" + str(locator) + "' holds the complete specification; every exact value in it is part of the answer. " if locator and str(locator) != str(tg) else "")
-                            + "Copy exact text. If none, reply NOT FOUND. One value per line.")
+                            + (_lit(tg) if _is_literal(tg) else _schema_for(tg, batch))
+                            + ("The excerpt containing the marker '" + str(locator) + "' holds the complete specification; every exact value in it is part of the answer. " if False else "")
+                            + "Copy exact text. If none, reply NOT FOUND.")
 
             biggest = max(biggest, len(p))
-            r = client.chat_full(prompt=p, max_tokens=max_tokens,
+            r = client.chat_full(prompt=p, max_tokens=min(int(max_tokens), 128),
                                  temperature=temperature, continua=True)
             calls += 1
             out.append((tg, (r.text or "").strip()))
+            # Valore radicato trovato: i batch restanti sono solo costo.
+            # (Se il valore e assente si scandiscono tutti: niente scorciatoie.)
+            _txt = (r.text or "").strip()
+            _tail = str(tg).rsplit(':', 1)[-1] if ':' in str(tg) else ''
+            _fields = [x.strip().lower() for x in re.split(r'\s+e\s+|,|\s+and\s+|&', _tail) if x.strip()]
+            _complete = bool(_fields) and all(f in _txt.lower() for f in _fields)
+            if _grounded_value(_txt, batch) and (_complete or len(_fields) <= 1):
+                # Con un solo campo generico non fermarsi al primo batch:
+                # potrebbe contenere un valore radicato ma irrilevante.
+                if _complete:
+                    break
     return out,calls,biggest
 
 
@@ -1694,6 +1735,82 @@ def _avoid_block_cut(doc, a, b, rc):
     return a, b
 
 
+
+_SYNONYMS = {
+    "versione": ("version",), "libreria": ("library",),
+    "porta": ("port", "base_url"), "server": ("base_url",),
+    "valore": ("value",), "indirizzo": ("address",),
+    "manutentore": ("maintainer", "author"), "funzione": ("def",),
+    "stringa": ("return",), "restituita": ("return",),
+    "nome": ("name",), "codice": ("code",), "chiave": ("key",),
+}
+_STOP = {"del", "di", "il", "la", "le", "che", "per", "con", "una", "uno",
+         "the", "and", "for", "with", "esatto", "esatta", "valore"}
+
+
+def _partial_windows(documento, low, q, rc, per_target):
+    """Fallback deterministico: domande naturali senza frase esatta nel testo.
+
+    Python propone finestre verbatim intorno alle occorrenze delle parole
+    del target (con sinonimi minimi), punteggio per termini distinti presenti.
+    Nessuna compressione, nessuna invenzione: il modello decide sulle finestre.
+    """
+    words = [w for w in re.findall(r"[a-z0-9à-ù_]{3,}", q) if w not in _STOP]
+    if not words:
+        return []
+    # Un codice/identificatore nel target che non esiste nel documento
+    # significa assente: niente finestre parziali che facciano rispondere
+    # con il codice di un altro target.
+    for tok in re.findall(r"[a-z]{2,}[-_][a-z0-9]{3,}", q):
+        if tok not in low:
+            return []
+    terms = []
+    for w in words:
+        terms.append(w)
+        terms.extend(_SYNONYMS.get(w, ()))
+    terms = list(dict.fromkeys(terms))
+    positions = []
+    for term in terms:
+        start, count = 0, 0
+        while count < 200:
+            k = low.find(term, start)
+            if k < 0:
+                break
+            positions.append(k)
+            start = k + len(term)
+            count += 1
+    if not positions:
+        return []
+    half = max(200, min(600, rc // 2))
+    scored, seen = [], set()
+    for k in positions:
+        a, b = max(0, k - half), min(len(documento), k + half)
+        if (a, b) in seen:
+            continue
+        seen.add((a, b))
+        w_low = low[a:b]
+        distinct = sum(1 for t in terms if t in w_low)
+        hits = sum(w_low.count(t) for t in terms)
+        # Termini rari/lunghi (codici, costanti) pesano piu delle parole comuni.
+        rare = sum(2 for t in terms if len(t) >= 8 and t in w_low)
+        # Una definizione/assegnazione con URL o numero e quasi sempre il
+        # valore cercato, non una menzione in prosa.
+        assign = 15 if re.search(r"=\s*[\"']?https?://", w_low) else 0
+        assign += 20 if ("127.0.0.1" in w_low or "localhost" in w_low) else 0
+        numeric = 5 if re.search(r":\d{2,5}\b", w_low) else 0
+        scored.append((-(distinct * 10 + rare + assign + numeric + min(hits, 20)), a, documento[a:b].replace("\n", " ")))
+    scored.sort()
+    out, used = [], []
+    for _score, a, w in scored:
+        if any(abs(a - u) < half for u in used):
+            continue
+        used.append(a)
+        out.append(w)
+        if len(out) >= max(1, min(4, per_target)):
+            break
+    return out
+
+
 def _find_windows(documento, low, q, window, max_tokens, rc, per_target, par_sep):
     """Collect the verbatim windows for ONE search string.
 
@@ -1705,6 +1822,7 @@ def _find_windows(documento, low, q, window, max_tokens, rc, per_target, par_sep
     # an empty asked in a paired target, since each channel calls this).
     if not q or not q.strip():
         return []
+    q = q.lower()
     wins, start, seen = [], 0, set()
     # Tetto adattivo basato sulla frequenza della parola nel testo
     # Collect ALL distinct occurrences; the caller caps AFTER scoring so a
@@ -1779,7 +1897,15 @@ def _find_windows(documento, low, q, window, max_tokens, rc, per_target, par_sep
             seen.add(w)
             wins.append(w)
         start = k + hit
-    return wins
+    if wins:
+        # Frase esatta assente: le finestre fuzzy possono essere quelle
+        # sbagliate (parole comuni altrove). Unisci il fallback parziale
+        # invece di fidarsi del primo canale.
+        if q not in low:
+            extra = _partial_windows(documento, low, q, rc, per_target)
+            return list(dict.fromkeys(extra + wins[:3]))
+        return wins
+    return _partial_windows(documento, low, q, rc, per_target)
 
 def _evidence_for(val, wins, locator=None):
     """The document line containing the accepted value, verbatim: a bare value
@@ -1841,6 +1967,13 @@ def _grounded_value(val, wins):
         if v and v in hay:
             kept.append(seg)
             continue
+        # Etichetta schema ("valore: 5.0.2", "codice: QL-1"): giudica il
+        # valore dopo i due punti, l etichetta non sta nel documento.
+        if ": " in seg:
+            _val = _norm_sep(seg.split(": ", 1)[1])
+            if _val and _val in hay:
+                kept.append(seg)
+                continue
         parts = [p.strip() for p in re.split(r",|;| / |/| = |=| - | e | and | \+ ", seg) if p.strip()]
         norms = [_norm_sep(p) for p in parts]
         if len(parts) >= 2 and all(n and n in hay for n in norms):
@@ -1877,6 +2010,7 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
         targets = [re.sub(r"^\d+[\.\)\-]\s*", "", ln).strip(" -\t.") for ln in (r.text or "").splitlines()]
         targets = [x for x in targets if 2 < len(x) <= 40][:8]
     findings, calls, biggest = [], 0, 0
+    first_pass_windows = {}
     evidence = {}
     ungrounded = []
     _tl=[_LEGGI,_CERCA,_SFOGLIA]+([_LEGGI_RAMO] if getattr(client,"spill",False) else [])
@@ -1896,7 +2030,11 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
             findings.append((label, asked, "NOT FOUND"))
             continue
         wins = list(dict.fromkeys(wins))
-        wins = _score_windows(wins, qa, cap=per_target)  # cap must not split a score tie
+        if q in low or qa in low:
+            wins = _score_windows(wins, qa, cap=per_target)
+        else:
+            wins = wins[:per_target]  # ordine di punteggio parziale, non riordinare
+        first_pass_windows[label] = set(wins)  # cap must not split a score tie
         # _dedup_by_overlap rimosso: Python informa il modello di TUTTE le finestre,
         # il modello decide cosa usare con contesto completo
         # Count by ACTUAL lengths, not nominal: if windows are smaller than expected,
@@ -1931,8 +2069,8 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
         if qa == _loc.lower().strip():
             continue  # identical channel already covered (with scoring) in the first pass
         w2 = _find_windows(documento, low, qa, window, max_tokens, rc, per_target, par_sep)  # B2: niente pack, le finestre vanno tutte in _ask_windows
-        if not w2:
-            continue
+        if not w2 or set(w2) <= first_pass_windows.get(label, set()):
+            continue  # stesse finestre gia scandite: ripeterle e solo costo
         registry2=[f"{lab} ({k}): {v}" for lab,k,v in findings if v and v.strip() and v!="NOT FOUND"]
         v2, n2, g2 = _ask_windows(client, w2, asked, question, max_tokens, temperature, room, registry2,locator=_loc)
         calls += n2; biggest = max(biggest, g2); supp += 1
@@ -1977,7 +2115,7 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
         text = draft
         synth_valid, missing_vals, synth_call = True, [], 0
     else:
-        r = client.chat_full(prompt=p, max_tokens=synth_tokens, temperature=temperature, continua=True)
+        r = client.chat_full(prompt=p, max_tokens=synth_tokens, temperature=temperature, continua=False)
         text = r.text or ""
         synth_valid, missing_vals = _validate_synth(text, found, targets)
         synth_call = 1
@@ -1996,7 +2134,7 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
         p2 = ("Copy these lines EXACTLY, one per line. "
               "Do not add any other text.\n\n" + draft + "\n\nCopy now:")
         biggest = max(biggest, len(p2))
-        r2 = client.chat_full(prompt=p2, max_tokens=synth_tokens, temperature=temperature, continua=True)
+        r2 = client.chat_full(prompt=p2, max_tokens=synth_tokens, temperature=temperature, continua=False)
         repair_calls += 1
         text2 = r2.text or ""
         if _validate_synth(text2, found, targets)[0]:
