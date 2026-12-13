@@ -15,10 +15,12 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Regression suite (12 checks)
-        run: python test_regressioni.py
+        run: python tests/test_regressioni.py
       - name: Core suite (31 checks)
-        run: python test_bocconcini.py
-      - name: Spill senza perdita
-        run: python test_spill.py
+        run: python tests/test_bocconcini.py
+      - name: Sintesi e radicamento (25 checks)
+        run: python tests/test_sintesi_ab.py
       - name: Headline claim, no model, no server
-        run: python benchmark_tank.py --no-model
+        run: python tests/benchmark_tank.py --no-model
+      - name: Natural questions windows (7 checks)
+        run: python tests/test_finestre_naturali.py
