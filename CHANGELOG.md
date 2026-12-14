@@ -1,3 +1,7 @@
+## 5.0.3
+
+- Calibration honesty on transport errors: a server dying mid-ladder (OOM, connection lost, HTTP 5xx) is now inconclusive, retried once, and the best passing step is stored flagged degraded with a warning on read, instead of silently becoming a false cognitive verdict. Optional probe_all_steps. Fit-guard now logs instead of swallowing the ceiling step. Fake-server tests added. Thanks to r4mp for the tester report, the defect analysis and the fix (PR #3).
+
 # Changelog
 
 ## 5.0.2

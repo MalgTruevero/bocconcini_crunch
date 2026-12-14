@@ -264,3 +264,8 @@ when you fork and republish is a courtesy, not a licence requirement.
 
 The package on PyPI is `bocconcini`; the repository is `bocconcini_crunch`.
 Italian edition: [README.it.md](README.it.md).
+
+
+## Contributors
+
+- **r4mp** — tester report on very different hardware (124 GB host, Qwen 35B via llama.cpp, verified cognitive window of at least 45,104 tokens), found two bogus cached calibration windows caused by transport errors and a silent fit-guard skip, and contributed the fix with fake-server tests (PR #3).
