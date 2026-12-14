@@ -1812,7 +1812,8 @@ class LlamaCppClient:
                  server_pid_file: Optional[str] = None, target_seconds: Optional[float] = None,
                  idle_limit: Optional[float] = None, modalita_tartaruga: bool = False,
                  tokenizer: Optional[Any] = None, verify_tls: bool = True, auto_reduce_mode: str = "auto",
-                 cognitive_limit: Optional[int] = None, spill: bool = False, **_ignored: Any) -> None:
+                 cognitive_limit: Optional[int] = None, spill: bool = False,
+                 probe_all_steps: bool = False, **_ignored: Any) -> None:
         self.base_url = _check_base_url(base_url)
         if _ignored:
             log.warning("ignored arguments: %s", ", ".join(sorted(_ignored)))
@@ -1832,6 +1833,7 @@ class LlamaCppClient:
         self.persist_profile, self.target_seconds = persist_profile, target_seconds
         self.tokenizer, self.verify_tls, self.auto_reduce_mode = tokenizer, verify_tls, auto_reduce_mode
         self.cognitive_limit = int(cognitive_limit) if cognitive_limit else None
+        self.probe_all_steps = bool(probe_all_steps) or os.environ.get("BOCCONCINI_PROBE_ALL_STEPS") == "1"
         self.modalita_tartaruga = bool(modalita_tartaruga) or os.environ.get("BOCCONCINI_NO_TIMEOUT") == "1"
         if idle_limit is not None:
             self.idle_limit = float(idle_limit)
@@ -1998,6 +2000,14 @@ class LlamaCppClient:
     # processes every token, no error is raised, the answer is simply wrong.
     _COG_STEPS = (512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192)
 
+    # Transport failures (server down, HTTP 5xx, connection reset, busy) say
+    # nothing about the model. Counting them as cognitive failures can store a
+    # bogus window: on a shared-RAM host the big probes OOM-killed the server
+    # mid-ladder and the last PASSING step was stored as the limit.
+    _TRANSPORT_KINDS = frozenset(
+        {"connection", "http", "server", "busy", "aborted", "stream_interrupted"})
+    _TRANSPORT_BACKOFF_S = 2.0
+
     _COG_LOCK = threading.Lock()
 
     def _cog_path(self) -> Optional[Path]:
@@ -2034,15 +2044,19 @@ class LlamaCppClient:
                 return int(v)
         return None
 
-    def _cog_store(self, limit: int, n_ctx: int) -> None:
+    def _cog_store(self, limit: int, n_ctx: int, degraded: bool = False) -> None:
         """Write immediately and atomically. Never throttled: losing this costs
-        another calibration run."""
+        another calibration run. ``degraded`` marks a window measured while the
+        server was unstable (transport errors mid-ladder)."""
         p = self._cog_path()
         if p is None or not self.persist_profile:
             return
         with self._COG_LOCK:
             entries = self._cog_read()
-            entries[self._hw_key()] = {"limit": int(limit), "n_ctx": int(n_ctx), "ts": time.time()}
+            entry: Dict[str, Any] = {"limit": int(limit), "n_ctx": int(n_ctx), "ts": time.time()}
+            if degraded:
+                entry["degraded"] = True
+            entries[self._hw_key()] = entry
             try:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 tmp = p.with_name(p.name + ".tmp.%d" % os.getpid())
@@ -2108,6 +2122,8 @@ class LlamaCppClient:
         # Reserve exactly the generation we ask for: a second literal here
         # drifted to 32 while max_tokens stayed 96, so the probe overflowed.
         if ptoks > int(n_ctx * CTX_MARGIN) - gen:
+            log.warning("cognitive probe target %d built %d prompt tokens: "
+                        "over the reserved window, skipped (no failure, no pass)", target, ptoks)
             return None
         c = _Call(msgs, temperature=0.0, max_tokens=gen, thinking=False, continua=False, stream=False)
         r = self._turn_once(c, msgs, gen, False, None, None, ptoks, None)
@@ -2115,16 +2131,29 @@ class LlamaCppClient:
         log.info("cognitive probe: %d tokens, needle %s, answer %r", ptoks, needle, (r.text or "")[:40])
         return ptoks if needle in re.sub(r"[\s.,'\-]", "", answer) else False   # the size ACTUALLY tested, not the target
 
-    def _cognitive_limit(self, n_ctx: Optional[int] = None) -> int:
+    def _cognitive_limit(self, n_ctx: Optional[int] = None,
+                         probe_all_steps: Optional[bool] = None) -> int:
         """Largest prompt size this model passed the needle test at (0 = unknown).
 
         Only a PASSED probe is stored. A failed first probe proves nothing (template,
         language, a busy server): it is reported and measured again next time, it never
         becomes a limit that shrinks every later request.
+
+        TRANSPORT failures (HTTP 5xx, connection reset, busy server) are not evidence
+        about the model: they are retried once with a short backoff and then treated as
+        inconclusive — the window measured so far is stored with ``degraded: true``
+        instead of the transport failure silently ending the ladder and storing the
+        last passing step as if it were the final verdict.
+
+        ``probe_all_steps`` (client flag or per-call override) keeps climbing after a
+        WRONG answer, so a hole in the middle doesn't hide a higher passing step; the
+        stored limit is still the largest step that passed.
         """
         stored = self._cog_stored()
         if stored:
             return stored
+        if probe_all_steps is None:
+            probe_all_steps = self.probe_all_steps
         n_ctx = int(n_ctx or self._info()["n_ctx"])
         ceiling = int(n_ctx * CTX_MARGIN) - self._probe_gen()
         steps = [t for t in self._COG_STEPS if t <= ceiling]
@@ -2133,27 +2162,44 @@ class LlamaCppClient:
         hw = self._hw()
         pre, gen = hw.get("prefill_tps") or 3.0, hw.get("tps") or 3.0
         log.warning("measuring the cognitive window: up to %d probes, about %.0f min "
-                    "(once per model + n_ctx, then read from disk)",
-                    len(steps), sum(t / pre + 96 / gen for t in steps) / 60.0)
-        limit, failed = 0, False
+                    "(once per model + n_ctx, then read from disk)%s",
+                    len(steps), sum(t / pre + 96 / gen for t in steps) / 60.0,
+                    " [all steps]" if probe_all_steps else "")
+        limit, failed, degraded = 0, False, False
         with lavoro_atomico(self.base_url):
             for target in steps:
                 ok: Any = None
+                transport = False
                 for _try in range(2):
                     try:
                         ok = self._cog_probe(target, n_ctx)
+                        transport = False
                     except ModelError as exc:
-                        log.warning("cognitive probe at %d failed: %s", target, exc)
+                        transport = getattr(exc, "kind", "") in self._TRANSPORT_KINDS
+                        log.warning("cognitive probe at %d failed%s: %s",
+                                    target, " (transport)" if transport else "", exc)
                         ok = None
+                        if transport and _try == 0:
+                            time.sleep(self._TRANSPORT_BACKOFF_S)
                     if ok:
                         break
-                if not ok:
-                    failed = ok is False or ok is None
-                    break
+                if ok is False and not probe_all_steps:
+                    break                      # real wrong answer: end of the ladder
+                if ok is None:
+                    degraded = True
+                    if not limit and target == steps[0]:
+                        failed = True          # fail-first (unchanged): nothing stored
+                        break
+                    log.warning("cognitive probe at %d inconclusive (transport): it "
+                                "cannot be counted as a cognitive failure", target)
+                    if not probe_all_steps:
+                        break
+                    continue
                 limit = int(ok)
         if limit:
-            self._cog_store(limit, n_ctx)
-            log.warning("cognitive window: %d tokens (n_ctx=%d)", limit, n_ctx)
+            self._cog_store(limit, n_ctx, degraded=degraded)
+            log.warning("cognitive window: %d tokens (n_ctx=%d)%s", limit, n_ctx,
+                        " (degraded: transport errors during the measurement)" if degraded else "")
         else:
             log.warning("cognitive window: inconclusive%s: nothing stored, no limit applied",
                         " (the first probe failed)" if failed else "")

@@ -107,7 +107,13 @@ the bites are optimal for *your* device — a Raspberry Pi, an old laptop
 and a gaming PC each get their own numbers. Re-run `calibra()` only when
 you change model, context size, or hardware. If you already know your
 limit, set it by hand with `cognitive_limit=` or the
-`BOCCONCINI_COGNITIVE_LIMIT` environment variable.
+`BOCCONCINI_COGNITIVE_LIMIT` environment variable. Two knobs change how the
+ladder behaves on unstable servers: transport failures (HTTP 5xx, connection
+reset) are retried with a short backoff and treated as *inconclusive* — the
+best passing step is stored flagged `degraded: true` instead of silently
+becoming the verdict — and `probe_all_steps=True` (or
+`BOCCONCINI_PROBE_ALL_STEPS=1`) keeps climbing after a wrong answer and stores
+the largest passing step.
 
 **If you never calibrate, it is a mess** — and the library will not hide
 it: with no measurement it can only trust the nominal window, so prompts
