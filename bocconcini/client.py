@@ -2165,9 +2165,11 @@ class LlamaCppClient:
         (fit-guard skip, protocol/empty errors) are skipped the same way but do NOT set
         the degraded flag.
 
-        ``probe_all_steps`` (client flag or per-call override) keeps climbing after a
-        WRONG answer, so a hole in the middle doesn't hide a higher passing step; the
-        stored limit is still the largest step that passed.
+        ``probe_all_steps`` is a client flag (constructor arg) or an env var read at
+        construction; the internal per-call override exists for tests and callers
+        that reach ``_cognitive_limit()`` directly. A transport error observed in
+        EITHER try marks the step degraded (conservative: better a flagged window
+        than an unflagged one).
         """
         stored = self._cog_stored()
         if stored:
@@ -2675,10 +2677,9 @@ class LlamaCppClient:
                     else:
                         kind = "context_overflow" if ("context" in low or "exceed" in low or "too long" in low) else "http"
                     extra = ""
-                    if kind == "context_overflow":
-                        learned = self._harvest_n_ctx(exc.body)
-                        if learned:
-                            extra = " [context window learned: %d tokens; retry will use it]" % learned
+                    learned = self._harvest_n_ctx(exc.body)   # also from 5xx: the body
+                    if learned:                               # is often the only place
+                        extra = " [context window learned: %d tokens; retry will use it]" % learned
                     raise ModelError("server answered HTTP %d at %s: %s%s" % (exc.status, url, exc.body[:300], extra),
                                      kind=kind) from exc
                 self._url_ok = url

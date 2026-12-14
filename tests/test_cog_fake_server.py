@@ -44,6 +44,7 @@ class FakeServer:
         self.http500_above = 10**9    # HTTP 500 when the prompt is bigger than this
         self.http500_first = 0        # 500 on the first N chat requests (any size)
         self.fail_first_try_per_size = False  # 500 on the FIRST request of each new size
+        self.body500 = "synthetic server error"
         self.seen_sizes = set()
         self.requests = []
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
@@ -83,11 +84,11 @@ class FakeServer:
                         self._send(500, {"error": {"message": "synthetic server error"}})
                         return
                     if ptoks > outer.http500_above:
-                        self._send(500, {"error": {"message": "synthetic server error"}})
+                        self._send(500, {"error": {"message": outer.body500}})
                         return
                     if outer.fail_first_try_per_size and ptoks not in outer.seen_sizes:
                         outer.seen_sizes.add(ptoks)
-                        self._send(500, {"error": {"message": "synthetic server error"}})
+                        self._send(500, {"error": {"message": outer.body500}})
                         return
                     lo, hi = outer.wrong_between or (0, -1)
                     content = "0000" if lo <= ptoks <= hi else needle
@@ -109,6 +110,7 @@ def make_client(srv, tmp, probe_all_steps=False):
     c._info = lambda: {"n_ctx": 8192}
     c._hw = lambda: {"prefill_tps": 100000.0, "tps": 100000.0}
     c._cog_path = lambda: pathlib.Path(tmp) / "cognitive_limit.json"
+    c._TRANSPORT_BACKOFF_S = 0.0   # tests stay fast; backoff itself is trivial
     return c
 
 import logging
@@ -224,6 +226,20 @@ data = json.loads(CACHE.read_text())
 e = list(data["entries"].values())[-1]
 check("7 retry recovers, full ladder completes", 5800 <= limit7 <= 7600, "limit=%d" % limit7)
 check("7 recovery is not degraded", e.get("degraded") is not True, json.dumps(e))
+srv.stop()
+
+# -- 8: HTTP 500 with "context" in the body is STILL transport (regression) --
+fresh_tmp()
+srv = FakeServer()
+srv.http500_above = 5600
+srv.body500 = "the context buffer is full: prompt exceeds the model too long window"
+c = make_client(srv, CACHE.parent)
+limit8 = c._cognitive_limit(n_ctx=8192)
+data = json.loads(CACHE.read_text())
+e = list(data["entries"].values())[-1]
+check("8 5xx+context-body flagged degraded (transport, not cognitive)", e.get("degraded") is True,
+      json.dumps(e))
+check("8 best pass still stored", 5800 <= limit8 <= 6600, "limit=%d" % limit8)
 srv.stop()
 
 print("\n%d verifiche, %d fallite" % (n_check, len(fails)))
