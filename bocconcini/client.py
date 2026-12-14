@@ -2025,12 +2025,19 @@ class LlamaCppClient:
         except (ValueError, OSError):
             return {}
 
+    _COG_DEGRADED_WARNED = None  # process-level guard, see _cog_stored()
+
     def _cog_stored(self) -> Optional[int]:
         """The measured window for THIS model at THIS n_ctx, or None.
 
         Kept in its own file with no expiry: it is a property of the model, not of
         the moment, and it costs minutes to measure. Speed measurements live in the
         hardware profile and legitimately expire; this must not.
+
+        A degraded entry (measured while the server threw transport errors) is
+        still returned — the value was genuinely passed — but at most once per
+        process a warning points out that it should be re-measured on a healthy
+        server or overridden with ``cognitive_limit=``.
         """
         forced = self.cognitive_limit or _env_int("BOCCONCINI_COGNITIVE_LIMIT")
         if forced and forced > 0:
@@ -2042,8 +2049,15 @@ class LlamaCppClient:
             v = e.get("limit")
             if isinstance(v, (int, float)) and v > 0:
                 if e.get("degraded"):
-                    log.warning("using a degraded cognitive measurement (%d tokens at "
-                                "n_ctx=%d, taken while the server was unstable)", int(v), n_ctx)
+                    warned = type(self)._COG_DEGRADED_WARNED
+                    if warned is None:
+                        warned = type(self)._COG_DEGRADED_WARNED = set()
+                    if self._hw_key() not in warned:
+                        warned.add(self._hw_key())
+                        log.warning("using a degraded cognitive measurement (%d tokens at "
+                                    "n_ctx=%d, taken while the server was unstable; "
+                                    "re-measure on a healthy server or override with "
+                                    "cognitive_limit=)", int(v), n_ctx)
                 return int(v)
         return None
 
@@ -2175,12 +2189,13 @@ class LlamaCppClient:
         with lavoro_atomico(self.base_url):
             for target in steps:
                 ok: Any = None
-                transport = False
+                saw_transport = False
                 for _try in range(2):
                     try:
                         ok = self._cog_probe(target, n_ctx)
                     except ModelError as exc:
                         transport = getattr(exc, "kind", "") in self._TRANSPORT_KINDS
+                        saw_transport = saw_transport or transport
                         log.warning("cognitive probe at %d failed%s: %s",
                                     target, " (transport)" if transport else "", exc)
                         ok = None
@@ -2194,7 +2209,7 @@ class LlamaCppClient:
                 if ok is False:
                     continue                    # all-steps: a hole must not reset the best pass
                 if ok is None:
-                    if transport:
+                    if saw_transport:
                         degraded = True
                         log.warning("cognitive probe at %d inconclusive (transport): it "
                                     "cannot be counted as a cognitive failure", target)
@@ -2651,7 +2666,14 @@ class LlamaCppClient:
                         log.warning("HTTP %d: retrying without optional fields", exc.status)
                         continue
                     low = exc.body.lower()
-                    kind = "context_overflow" if ("context" in low or "exceed" in low or "too long" in low) else "http"
+                    # 5xx is always transport, never evidence about the prompt:
+                    # an OOM-500 whose body mentions "context" must not be
+                    # classified as context_overflow (it would corrupt the
+                    # cognitive ladder, see tests/test_cog_fake_server.py).
+                    if exc.status >= 500:
+                        kind = "http"
+                    else:
+                        kind = "context_overflow" if ("context" in low or "exceed" in low or "too long" in low) else "http"
                     extra = ""
                     if kind == "context_overflow":
                         learned = self._harvest_n_ctx(exc.body)

@@ -10,8 +10,17 @@ Scenarios:
      stores the largest passing step
   5. the fit-guard is no longer silent: an oversized target logs and returns None
 """
-import io, json, pathlib, re, sys, tempfile, threading
+import io, json, os, pathlib, re, sys, tempfile, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+_tmp_root = tempfile.mkdtemp(prefix="bocconcini_fake_")
+# isolate HOME/Cache BEFORE importing the lib: no writes into a real user cache,
+# no BOCCONCINI_* env leaking into the scenarios
+os.environ["HOME"] = _tmp_root
+os.environ["XDG_CACHE_HOME"] = os.path.join(_tmp_root, "cache")
+for _k in list(os.environ):
+    if _k.startswith("BOCCONCINI_"):
+        del os.environ[_k]
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from bocconcini.client import OpenAICompatClient as Client
@@ -38,6 +47,8 @@ class FakeServer:
         self.seen_sizes = set()
         self.requests = []
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
+        import atexit
+        atexit.register(httpd.shutdown)
         self.port = httpd.server_address[1]
         self.thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         self.httpd = httpd
@@ -103,7 +114,7 @@ def make_client(srv, tmp, probe_all_steps=False):
 import logging
 logging.disable(logging.CRITICAL)
 
-CACHE = pathlib.Path(tempfile.mkdtemp(prefix="bocconcini_fake_")) / "cognitive_limit.json"
+CACHE = pathlib.Path(_tmp_root) / "cognitive_limit.json"
 
 def fresh_tmp():
     CACHE.unlink(missing_ok=True)
@@ -118,6 +129,22 @@ data = json.loads(CACHE.read_text())
 e = list(data["entries"].values())[-1]
 check("1 best pass stored despite transport 500", 5800 <= limit <= 6600, "limit=%d" % limit)
 check("1 entry flagged degraded", e.get("degraded") is True, json.dumps(e))
+srv.stop()
+
+# -- 1b: read side — degraded entry returned, warning logged exactly once ----
+logging.disable(logging.NOTSET)
+buf1 = io.StringIO()
+h1 = logging.StreamHandler(buf1)
+logging.getLogger("bocconcini").addHandler(h1)
+c_read = make_client(srv, CACHE.parent)
+r1 = c_read._cog_stored()
+r2 = c_read._cog_stored()
+logging.getLogger("bocconcini").removeHandler(h1)
+logging.disable(logging.CRITICAL)
+log1 = buf1.getvalue()
+check("1b degraded value is returned", r1 == limit, "r1=%s limit=%d" % (r1, limit))
+check("1b warns exactly once per process",
+      log1.count("using a degraded cognitive measurement") == 1, repr(log1))
 srv.stop()
 
 # -- 2: transport failure at the first step -> nothing stored ---------------
@@ -142,15 +169,23 @@ check("3 best pass before wrong answer", 400 <= limit < 700, "limit=%d" % limit)
 check("3 not degraded", e.get("degraded") is not True, json.dumps(e))
 srv.stop()
 
-# -- 4: probe_all_steps climbs past the hole --------------------------------
+# -- 4: probe_all_steps climbs past the hole (same config, own servers) -----
 fresh_tmp()
 srv = FakeServer()
 srv.wrong_between = (500, 2000)  # hole from 768 up to ~2048, passes from ~3072
+c = make_client(srv, CACHE.parent)
+limit_default = c._cognitive_limit(n_ctx=8192)
+srv.stop()
+
+fresh_tmp()
+srv = FakeServer()
+srv.wrong_between = (500, 2000)
 c = make_client(srv, CACHE.parent, probe_all_steps=True)
 limit_all = c._cognitive_limit(n_ctx=8192)
 data = json.loads(CACHE.read_text())
 e = list(data["entries"].values())[-1]
-check("4 all-steps finds a higher pass", limit_all > limit, "all=%d default=%d" % (limit_all, limit))
+check("4 all-steps finds a higher pass", limit_all > limit_default,
+      "all=%d default=%d" % (limit_all, limit_default))
 check("4 largest step stored", limit_all >= 1000, "limit=%d" % limit_all)
 check("4 not degraded", e.get("degraded") is not True, json.dumps(e))
 srv.stop()
