@@ -34,6 +34,8 @@ class FakeServer:
         self.wrong_between = None     # (lo, hi): wrong answer when lo <= server size estimate <= hi
         self.http500_above = 10**9    # HTTP 500 when the prompt is bigger than this
         self.http500_first = 0        # 500 on the first N chat requests (any size)
+        self.fail_first_try_per_size = False  # 500 on the FIRST request of each new size
+        self.seen_sizes = set()
         self.requests = []
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.port = httpd.server_address[1]
@@ -72,6 +74,10 @@ class FakeServer:
                     if ptoks > outer.http500_above:
                         self._send(500, {"error": {"message": "synthetic server error"}})
                         return
+                    if outer.fail_first_try_per_size and ptoks not in outer.seen_sizes:
+                        outer.seen_sizes.add(ptoks)
+                        self._send(500, {"error": {"message": "synthetic server error"}})
+                        return
                     lo, hi = outer.wrong_between or (0, -1)
                     content = "0000" if lo <= ptoks <= hi else needle
                     self._send(200, {"id": "x", "object": "chat.completion", "model": "fake-model",
@@ -84,6 +90,7 @@ class FakeServer:
 
     def stop(self):
         self.httpd.shutdown()
+        self.httpd.server_close()
 
 def make_client(srv, tmp, probe_all_steps=False):
     c = Client(base_url="http://127.0.0.1:%d/v1" % srv.port, model="fake-model",
@@ -104,12 +111,12 @@ def fresh_tmp():
 # -- 1: transport failure mid-ladder -> best pass stored, degraded: true ----
 fresh_tmp()
 srv = FakeServer()
-srv.http500_above = 5000
+srv.http500_above = 5600      # ceiling step (server est ~5975) fails; 6144 (est ~4938) passes
 c = make_client(srv, CACHE.parent)
 limit = c._cognitive_limit(n_ctx=8192)
 data = json.loads(CACHE.read_text())
 e = list(data["entries"].values())[-1]
-check("1 best pass stored despite transport 500", 3000 <= limit < 6144, "limit=%d" % limit)
+check("1 best pass stored despite transport 500", 5800 <= limit <= 6600, "limit=%d" % limit)
 check("1 entry flagged degraded", e.get("degraded") is True, json.dumps(e))
 srv.stop()
 
@@ -161,6 +168,27 @@ logging.getLogger("bocconcini").removeHandler(handler)
 logging.disable(logging.CRITICAL)
 check("5 oversized target returns None", got is None, repr(got))
 check("5 fit-guard logs now", "over the reserved window" in log_out)
+srv.stop()
+
+# -- 6: all-steps with plateau-then-fail -> the low pass survives -----------
+fresh_tmp()
+srv = FakeServer()
+srv.wrong_between = (500, 10 ** 9)   # pass at 512, everything above wrong
+c = make_client(srv, CACHE.parent, probe_all_steps=True)
+limit6 = c._cognitive_limit(n_ctx=8192)
+check("6 plateau-then-fail keeps the low pass", 400 <= limit6 < 700, "limit=%d" % limit6)
+srv.stop()
+
+# -- 7: transport error on the first try, recovery on the retry -------------
+fresh_tmp()
+srv = FakeServer()
+srv.fail_first_try_per_size = True   # every new prompt size: 500 once, then success
+c = make_client(srv, CACHE.parent)
+limit7 = c._cognitive_limit(n_ctx=8192)
+data = json.loads(CACHE.read_text())
+e = list(data["entries"].values())[-1]
+check("7 retry recovers, full ladder completes", 5800 <= limit7 <= 7600, "limit=%d" % limit7)
+check("7 recovery is not degraded", e.get("degraded") is not True, json.dumps(e))
 srv.stop()
 
 print("\n%d verifiche, %d fallite" % (n_check, len(fails)))

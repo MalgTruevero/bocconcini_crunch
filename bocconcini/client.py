@@ -2041,6 +2041,9 @@ class LlamaCppClient:
         if isinstance(e, dict) and int(e.get("n_ctx") or 0) == n_ctx:
             v = e.get("limit")
             if isinstance(v, (int, float)) and v > 0:
+                if e.get("degraded"):
+                    log.warning("using a degraded cognitive measurement (%d tokens at "
+                                "n_ctx=%d, taken while the server was unstable)", int(v), n_ctx)
                 return int(v)
         return None
 
@@ -2140,10 +2143,13 @@ class LlamaCppClient:
         becomes a limit that shrinks every later request.
 
         TRANSPORT failures (HTTP 5xx, connection reset, busy server) are not evidence
-        about the model: they are retried once with a short backoff and then treated as
-        inconclusive — the window measured so far is stored with ``degraded: true``
-        instead of the transport failure silently ending the ladder and storing the
-        last passing step as if it were the final verdict.
+        about the model: they are retried once after a short backoff and then treated as
+        inconclusive — if at least one step passed, that best result is stored with
+        ``degraded: true`` (and later reads log a warning) instead of the transport
+        failure silently ending the ladder and storing the last passing step as if it
+        were the final verdict. Inconclusive results WITHOUT a transport error
+        (fit-guard skip, protocol/empty errors) are skipped the same way but do NOT set
+        the degraded flag.
 
         ``probe_all_steps`` (client flag or per-call override) keeps climbing after a
         WRONG answer, so a hole in the middle doesn't hide a higher passing step; the
@@ -2173,7 +2179,6 @@ class LlamaCppClient:
                 for _try in range(2):
                     try:
                         ok = self._cog_probe(target, n_ctx)
-                        transport = False
                     except ModelError as exc:
                         transport = getattr(exc, "kind", "") in self._TRANSPORT_KINDS
                         log.warning("cognitive probe at %d failed%s: %s",
@@ -2184,14 +2189,21 @@ class LlamaCppClient:
                     if ok:
                         break
                 if ok is False and not probe_all_steps:
-                    break                      # real wrong answer: end of the ladder
+                    failed = True               # real wrong answer: end of the ladder
+                    break
+                if ok is False:
+                    continue                    # all-steps: a hole must not reset the best pass
                 if ok is None:
-                    degraded = True
+                    if transport:
+                        degraded = True
+                        log.warning("cognitive probe at %d inconclusive (transport): it "
+                                    "cannot be counted as a cognitive failure", target)
+                    else:
+                        log.warning("cognitive probe at %d inconclusive (fit-guard or "
+                                    "non-transport error): no transport failure observed", target)
                     if not limit and target == steps[0]:
-                        failed = True          # fail-first (unchanged): nothing stored
+                        failed = True           # fail-first (unchanged): nothing stored
                         break
-                    log.warning("cognitive probe at %d inconclusive (transport): it "
-                                "cannot be counted as a cognitive failure", target)
                     if not probe_all_steps:
                         break
                     continue
