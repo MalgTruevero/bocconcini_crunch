@@ -24,3 +24,5 @@ jobs:
         run: python tests/benchmark_tank.py --no-model
       - name: Natural questions windows (7 checks)
         run: python tests/test_finestre_naturali.py
+      - name: Cognitive ladder vs. fake server (18 checks)
+        run: python tests/test_cog_fake_server.py
