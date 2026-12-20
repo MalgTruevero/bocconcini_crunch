@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from .client import split_text, estimate_tokens
+from .client import split_text, estimate_tokens, ModelError, _STRONG_ERROR_KINDS
 __all__ = ["DocNode", "DocTree", "TreeError", "etichetta", "naviga", "albero_codice", "trova_fatti", "prepara_albero_ricco", "matrioska_profile", "prepare_matrioska_tree", "calibra_navigazione"]
 _MAX_BACKUPS = 5
 _DIARY_KEEP = 500
@@ -256,7 +256,7 @@ class DocTree:
                 "path": list(path)}
 
 
-_STOP = frozenset("""anche allora altro alcuni alcune ancora appena avere circa come contro cosa
+_STOP_ETICHETTA = frozenset("""anche allora altro alcuni alcune ancora appena avere circa come contro cosa
 della delle dello degli dopo dove essere fatto hanno molto nulla ogni para pelo pela perche quando
 quale quali quello questo questa queste questi quelli sono stato sulla sulle sullo suoi their there
 these those things through thus were what when where which while will with would""".split())
@@ -302,7 +302,7 @@ def etichetta(text: str, name: str = "", max_len: int = 160) -> Dict[str, str]:
     nums = list(dict.fromkeys(re.findall(r"\b\d[\d.,/\-]{1,20}\b", s)))[:8]
     freq: Dict[str, int] = {}
     for w in re.findall(r"[A-Za-z\u00c0-\u00ff]{5,}", s.lower()):
-        if w not in _STOP:
+        if w not in _STOP_ETICHETTA:
             freq[w] = freq.get(w, 0) + 1
     top = sorted(freq.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
     parts = []
@@ -376,14 +376,14 @@ def _evict(msgs: List[Dict[str, Any]], budget: int, cpt: float, per_msg: float =
             msgs[target]["_original_content"] = old
             if question:
                 # Filtro parole ad alta frequenza per evitare falsi positivi che gonfiano lo stub
-                _STOP = {"nel", "nella", "nelle", "nei", "negli", "con", "sono", "qui",
+                _STOP_STUB = {"nel", "nella", "nelle", "nei", "negli", "con", "sono", "qui",
                          "che", "per", "non", "una", "uno", "della", "delle", "del", "dei",
                          "gli", "questo", "questa", "quello", "quella", "fare", "avere",
                          "essere", "tipo", "cosa", "come", "dove", "quando", "anche", "solo",
                          "tutto", "molto", "piu", "ora", "mai", "the", "and", "for", "with",
                          "from", "this", "that", "what", "which", "has", "have", "been",
                          "will", "would", "python", "file", "testo", "codice", "funzione"}
-                words = {w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ0-9_]{3,}", question) if w.lower() not in _STOP}
+                words = {w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ0-9_]{3,}", question) if w.lower() not in _STOP_STUB}
                 # Complete units only: sentence ends or line breaks, never inside
                 # a sentence or a code line, where a cut splits one fact in two.
                 units = [u.strip() for u in re.split(r"(?<=[.!?])\s+|\n", old) if u.strip()]
@@ -1086,8 +1086,13 @@ def trova_fatti(testo: str, max_per_tipo: Optional[int] = None, contesto: int = 
 
             if tipo == "codice" and not _is_valid_code(v, testo, m.start(), m.end()):
                 continue  # Falso positivo: termine tecnico, data o versione
-                # Frequenza calcolata per TUTTI i tipi
-            freq = testo.count(v)
+            # Frequenza per TUTTI i tipi, a confini di token: lettere, cifre,
+            # trattino, punto e underscore fanno parte del token ("no" non
+            # conta dentro "autonomo", "3" non conta dentro "5.0.3"). Un punto
+            # di fine frase non blocca il conteggio: solo punto+alnum continua.
+            freq = len(re.findall(
+                r"(?<![\w\-])(?<!\w\.)" + re.escape(v) + r"(?![\w\-])(?!\.\w)",
+                testo))
             has_digit = any(c.isdigit() for c in v)
             has_alpha = any(c.isalpha() for c in v)
             if has_digit and has_alpha:
@@ -1744,8 +1749,8 @@ _SYNONYMS = {
     "stringa": ("return",), "restituita": ("return",),
     "nome": ("name",), "codice": ("code",), "chiave": ("key",),
 }
-_STOP = {"del", "di", "il", "la", "le", "che", "per", "con", "una", "uno",
-         "the", "and", "for", "with", "esatto", "esatta", "valore"}
+_STOP_QUERY = {"del", "di", "il", "la", "le", "che", "per", "con", "una", "uno",
+               "the", "and", "for", "with", "esatto", "esatta", "valore"}
 
 
 def _partial_windows(documento, low, q, rc, per_target):
@@ -1755,7 +1760,7 @@ def _partial_windows(documento, low, q, rc, per_target):
     del target (con sinonimi minimi), punteggio per termini distinti presenti.
     Nessuna compressione, nessuna invenzione: il modello decide sulle finestre.
     """
-    words = [w for w in re.findall(r"[a-z0-9à-ù_]{3,}", q) if w not in _STOP]
+    words = [w for w in re.findall(r"[a-z0-9à-ù_]{3,}", q) if w not in _STOP_QUERY]
     if not words:
         return []
     # Un codice/identificatore nel target che non esiste nel documento
@@ -1986,6 +1991,51 @@ def _grounded(val, wins):
     return bool(_grounded_value(val, wins))
 
 
+_TARGET_LINE = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+(.+?)\s*$")
+_TARGET_PAIR = re.compile(r"^([A-Za-z0-9_]+)\s*\(([^()]+)\)\s*:\s*(.+)$")
+
+
+def _targets_deterministic(question: str) -> List[Any]:
+    """Elenco dei target gia' scritto nella domanda: Python lo legge, niente modello.
+
+    Righe elenco ("- ", "* ", "1.", "1)") diventano target; una riga
+    "ID (ancora): richiesta" diventa la coppia (ancora, richiesta).
+    """
+    out: List[Any] = []
+    for ln in str(question or "").splitlines():
+        m = _TARGET_LINE.match(ln)
+        if not m:
+            continue
+        item = m.group(1).strip()
+        p = _TARGET_PAIR.match(item)
+        if p:
+            out.append((p.group(2).strip(), p.group(3).strip()))
+        elif 2 < len(item) <= 120:
+            out.append(item)
+        if len(out) >= 8:
+            break
+    return out
+
+
+def _stepwise_dir() -> Optional[Path]:
+    try:
+        env = os.environ.get("BOCCONCINI_CACHE")
+        base = Path(env) if env else Path.home() / ".cache" / "bocconcini"
+        return base / "stepwise"
+    except Exception:
+        return None
+
+
+def _stepwise_job_id(documento, question, targets, max_tokens, window, per_target, temperature) -> str:
+    manifest = {"doc": hashlib.sha256(str(documento).encode("utf-8", "replace")).hexdigest(),
+                "question": str(question),
+                "targets": [list(t) if isinstance(t, (tuple, list)) else t for t in targets],
+                "max_tokens": max_tokens, "window": window, "per_target": per_target,
+                "temperature": temperature}
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True, ensure_ascii=False)
+                          .encode("utf-8", "replace")).hexdigest()[:24]
+
+
 def ask_stepwise(client, documento: str, question: str, *, targets=None,
                  max_tokens: Optional[int] = None, window: Optional[int] = None, per_target: Optional[int] = None,
                  temperature: float = 0.0) -> Dict[str, Any]:
@@ -1994,6 +2044,15 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
     The model never has to remember what it already did: every sub-task starts
     with an empty history and sees only the verbatim windows for ITS target.
     The answers accumulate outside the model, so nothing is ever evicted.
+
+    Deterministic parents where possible: the target list is read from the
+    question when it is already enumerated there, and the final synthesis is
+    Python re-rendering the grounded values (no model copy call). Every
+    completed target is checkpointed atomically (ram_guard); a strong error
+    (connection/http/server/overflow) cuts the run at once and returns the
+    grounded findings so far with meta["stopped"], and an identical later call
+    resumes an INTERRUPTED run from the checkpoint (a completed run is marked
+    complete and never replayed). BOCCONCINI_NO_CHECKPOINT=1 disables it.
     """
     low = documento.lower()
     if max_tokens is None:
@@ -2004,11 +2063,16 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
     if per_target is None:
         per_target = _p.get("windows_per_target", 12)
     if not targets:
+        # Genitore deterministico: se la domanda elenca gia' i punti, Python
+        # li legge; il modello serve solo quando l'elenco non c'e'.
+        targets = _targets_deterministic(question)
+    if not targets:
         r = client.chat_full(prompt=("List the distinct items to find in this request, "
                                      "one per line, no numbering, no explanation.\nRequest: "
                                      + question), max_tokens=60, temperature=0.0, continua=False)
         targets = [re.sub(r"^\d+[\.\)\-]\s*", "", ln).strip(" -\t.") for ln in (r.text or "").splitlines()]
         targets = [x for x in targets if 2 < len(x) <= 40][:8]
+    targets = list(targets)
     findings, calls, biggest = [], 0, 0
     first_pass_windows = {}
     evidence = {}
@@ -2018,8 +2082,62 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
     rc=int(room*_p["chars_per_token"])
     # Paragraph separator as found in THIS document: blank line, else newline
     par_sep = "\n\n" if "\n\n" in documento else "\n"
+    # Checkpoint foglia: ogni target completato e' salvato atomicamente; una
+    # chiamata identica riprende da dove si era interrotta (errore forte incluso).
+    cp_path, completed_t, job_id = None, {}, ""
+    resumed = 0
+    stopped = ""
+    if os.environ.get("BOCCONCINI_NO_CHECKPOINT") != "1":
+        try:
+            from .ram_guard import load_checkpoint
+            job_id = _stepwise_job_id(documento, question, targets, max_tokens, window, per_target, temperature)
+            cdir = _stepwise_dir()
+            if cdir is not None:
+                cp_path = cdir / (job_id + ".json")
+                try:
+                    old = load_checkpoint(cp_path)
+                except Exception:
+                    old = None
+                if old and old.get("job_id") == job_id and int(old.get("total_parts") or 0) == len(targets) \
+                        and not old.get("complete"):
+                    completed_t = dict(old.get("completed_parts") or {})
+                    calls = int(old.get("calls") or 0)
+                    biggest = int(old.get("biggest") or 0)
+        except Exception:
+            cp_path, completed_t = None, {}
+
+    def _save_t(done=False):
+        if cp_path is None:
+            return
+        try:
+            from .ram_guard import save_checkpoint
+            save_checkpoint(cp_path, {"job_id": job_id, "total_parts": len(targets),
+                                      "completed_parts": completed_t,
+                                      "calls": calls, "biggest": biggest,
+                                      "complete": bool(done)})
+        except Exception:
+            pass
+
+    def _mark(label):
+        completed_t[label] = {
+            "findings": [list(f) for f in findings if f[0] == label],
+            "evidence": [[l, v, e] for (l, v), e in evidence.items() if l == label],
+            "ungrounded": [list(u) for u in ungrounded if u[0] == label],
+            "windows": sorted(first_pass_windows.get(label, set())),
+        }
+        _save_t()
+
     for idx, tg in enumerate(targets, 1):
         label = f"N{idx}"
+        entry = completed_t.get(label)
+        if isinstance(entry, dict):
+            findings.extend(tuple(f) for f in entry.get("findings") or [])
+            for ev in entry.get("evidence") or []:
+                evidence.setdefault((ev[0], ev[1]), ev[2])
+            ungrounded.extend(tuple(u) for u in entry.get("ungrounded") or [])
+            first_pass_windows[label] = set(entry.get("windows") or [])
+            resumed += 1
+            continue
         locator, asked = _target_pair(tg)
         q = locator.lower().strip()
         wins = _find_windows(documento, low, q, window, max_tokens, rc, per_target, par_sep)
@@ -2028,6 +2146,7 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
             wins = _merge_rr(wins, _find_windows(documento, low, qa, window, max_tokens, rc, per_target, par_sep))
         if not wins:
             findings.append((label, asked, "NOT FOUND"))
+            _mark(label)
             continue
         wins = list(dict.fromkeys(wins))
         if q in low or qa in low:
@@ -2044,7 +2163,15 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
         # _ask_windows() le divide in batch da room token: piu' chiamate
         # solo quando serve, nessuna finestra persa.
         registry=[f"{lab} ({k}): {v}" for lab,k,v in findings if v and v.strip() and v!="NOT FOUND"]
-        v,n,g=_ask_windows(client,wins,asked,question,max_tokens,temperature,room,registry,locator=locator)
+        try:
+            v,n,g=_ask_windows(client,wins,asked,question,max_tokens,temperature,room,registry,locator=locator)
+        except ModelError as exc:
+            if getattr(exc, "kind", "") not in _STRONG_ERROR_KINDS:
+                raise
+            # Taglio errore forte: server giu'/errore HTTP => stop subito.
+            # I target gia' completati restano nel checkpoint e nei findings.
+            stopped = "error: %s: %s" % (exc.kind, exc)
+            break
         calls+=n;biggest=max(biggest,g)
         for tg_key, val in v:
             gv = _grounded_value(val, wins)
@@ -2053,6 +2180,7 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
                 evidence.setdefault((label, gv), _evidence_for(gv, wins, locator))
             else:
                 ungrounded.append((label, tg_key, val))
+        _mark(label)
 
     # Filter NOT FOUND and present only found values
     # Coverage-aware supplement: retry ONLY the labels with no grounded value.
@@ -2061,6 +2189,8 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
     have = {lab for lab, _k, _v in findings if _v != "NOT FOUND" and _v.strip()}
     supp = 0
     for idx, tg in enumerate(targets, 1):
+        if stopped:
+            break
         label = f"N{idx}"
         if label in have:
             continue
@@ -2072,88 +2202,52 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
         if not w2 or set(w2) <= first_pass_windows.get(label, set()):
             continue  # stesse finestre gia scandite: ripeterle e solo costo
         registry2=[f"{lab} ({k}): {v}" for lab,k,v in findings if v and v.strip() and v!="NOT FOUND"]
-        v2, n2, g2 = _ask_windows(client, w2, asked, question, max_tokens, temperature, room, registry2,locator=_loc)
+        try:
+            v2, n2, g2 = _ask_windows(client, w2, asked, question, max_tokens, temperature, room, registry2,locator=_loc)
+        except ModelError as exc:
+            if getattr(exc, "kind", "") not in _STRONG_ERROR_KINDS:
+                raise
+            stopped = "error: %s: %s" % (exc.kind, exc)
+            break
         calls += n2; biggest = max(biggest, g2); supp += 1
         for tg_key, val in v2:
             gv = _grounded_value(val, w2)
             if gv:
                 findings.append((label, tg_key, gv))
                 evidence.setdefault((label, gv), _evidence_for(gv, w2, _loc))
+        _mark(label)
 
     found = [(lab, k, v) for lab, k, v in findings if v != "NOT FOUND" and v.strip() != ""]
     found=list(dict.fromkeys(found))
+    # Run senza errori: checkpoint marcato complete (mai riprodotto).
+    # Run tagliato da errore forte: resta incompleto, la prossima chiamata riprende.
+    _save_t(not stopped)
     if not found:
         return {"text": "NOT FOUND", "meta": {"targets": list(targets), "label_map": {f"N{i}": t for i, t in enumerate(targets, 1)}, "findings": findings,
                                                "sub_calls": calls, "biggest_prompt_chars": biggest,
-                                               "found_count": 0, "not_found_count": len(targets)}}
+                                               "found_count": 0, "not_found_count": len(targets),
+                                               "stopped": stopped, "checkpoint_resumed": resumed,
+                                               "checkpoint_path": str(cp_path) if cp_path else None}}
 
     righe, missing = _synth_rows(targets, found, evidence)
     not_found_count = len(missing)
 
-    # Sintesi come COMPITO DI COPIA (PROBLEMA A / B3).
-    # PERCHE' il vecchio p deragliava: 6 regole con negazioni + "ORIGINAL
-    # REQUEST (wording only, already fulfilled)" + note sui mancanti, e
-    # pochissimi dati. Un 4B in una chiamata separata, senza documento,
-    # segue le ISTRUZIONI invece dei dati e risponde con meta-testo inglese.
-    # ORA: Python ha gia' i valori radicati (_fallback_synth li rende in
-    # "N1: valore / N2: MISSING"). Il modello deve solo COPIARLI, una riga
-    # per riga, senza aggiungere altro. Copiare sa farlo anche un 4B.
-    # Se deraglia lo stesso: validazione valori + formato, estrazione
-    # deterministica delle righe Nn:, e in ultimo _fallback_synth (che e'
-    # gia' la risposta corretta: nessuna perdita, mai).
-    draft = _fallback_synth(found, targets)
-    p = ("Copy the lines below EXACTLY, one per line. "
-         "Do not add any other text, explanation or greeting.\n\n"
-         + draft + "\n\nCopy now:")
-    biggest = max(biggest, len(p))
+    # Sintesi DETERMINISTICA (genitore senza modello quando possibile).
+    # I valori sono gia' radicati e validati da Python: _fallback_synth li
+    # rende in "N1: valore / N2: MISSING" senza perdita. Il vecchio compito
+    # di COPIA affidato al modello aggiungeva 1-2 chiamate e il rischio di
+    # deragliamento (meta-testo inglese) senza aggiungere informazione:
+    # ora la risposta e' il draft stesso, nessuna chiamata, nessuna repair.
+    text = _fallback_synth(found, targets)
+    synth_valid, synth_call, repair_calls = True, 0, 0
     _pf = matrioska_profile(client)
-    _pt = int(len(p) / _pf["chars_per_token"]) + furniture_tokens(client, [])
+    _pt = int(len(text) / _pf["chars_per_token"]) + furniture_tokens(client, [])
     synth_tokens = max(1, min(_pf["answer_tokens"], _pf["usable_budget"] - _pt))
-    _draft_tokens = int(len(draft) / _pf["chars_per_token"]) + 1
-    repair_calls = 0
-    if synth_tokens < _draft_tokens:
-        text = draft
-        synth_valid, missing_vals, synth_call = True, [], 0
-    else:
-        r = client.chat_full(prompt=p, max_tokens=synth_tokens, temperature=temperature, continua=False)
-        text = r.text or ""
-        synth_valid, missing_vals = _validate_synth(text, found, targets)
-        synth_call = 1
-    if synth_valid and not _synth_format_ok(text, targets):
-        # Valori giusti, formato sporco (preambolo/meta-commento, oppure
-        # valori nudi senza etichette "N1: ..."): si tengono solo le righe
-        # Nn:, deterministicamente. Se non c'e' nemmeno una riga Nn: da
-        # estrarre, si usa il draft deterministico: i valori sono gli stessi,
-        # solo con le etichette rimesse. Nessuna perdita.
-        extracted = _extract_synth_lines(text, targets)
-        if extracted is not None and _validate_synth(extracted, found, targets)[0]:
-            text = extracted
-        else:
-            text = _fallback_synth(found, targets)
-    if not synth_valid and missing_vals:
-        p2 = ("Copy these lines EXACTLY, one per line. "
-              "Do not add any other text.\n\n" + draft + "\n\nCopy now:")
-        biggest = max(biggest, len(p2))
-        r2 = client.chat_full(prompt=p2, max_tokens=synth_tokens, temperature=temperature, continua=False)
-        repair_calls += 1
-        text2 = r2.text or ""
-        if _validate_synth(text2, found, targets)[0]:
-            if _synth_format_ok(text2, targets):
-                text = text2
-            else:
-                extracted = _extract_synth_lines(text2, targets)
-                text = extracted if (extracted is not None
-                                     and _validate_synth(extracted, found, targets)[0]) else _fallback_synth(found, targets)
-            synth_valid = True
-        else:
-            text = _fallback_synth(found, targets)
-            synth_valid = True
-    elif not synth_valid:
-        text = _fallback_synth(found, targets)
-        synth_valid = True
     return {"text": text, "meta": {"targets": list(targets), "label_map": {f"N{i}": t for i, t in enumerate(targets, 1)}, "findings": findings,
                                     "sub_calls": calls + synth_call + repair_calls, "biggest_prompt_chars": biggest,
-                                    "found_count": len(found), "not_found_count": not_found_count, "ungrounded_count": len(ungrounded), "synth_tokens": synth_tokens, "supplement_calls": supp, "repair_calls": repair_calls, "synth_valid": synth_valid}}
+                                    "found_count": len(found), "not_found_count": not_found_count, "ungrounded_count": len(ungrounded), "synth_tokens": synth_tokens, "supplement_calls": supp, "repair_calls": repair_calls, "synth_valid": synth_valid,
+                                    "stopped": stopped, "checkpoint_resumed": resumed,
+                                    "checkpoint_path": str(cp_path) if cp_path else None}}
 
 
 def matrioska_profile(client=None, chars_per_token=None):
@@ -2199,9 +2293,13 @@ def matrioska_profile(client=None, chars_per_token=None):
     max_facts = max(3, index_budget // 120)
     row_cost = 28 + 4 * max_facts
     max_children = max(3, index_budget // max(24, row_cost))
-    leaf_tokens = max(180, int(usable * 0.35))
-    leaf_chars = int(leaf_tokens * cpt)
     answer_tokens = max(120, usable // 4)
+    # Coefficiente derivato, non fisso: spazio reale dopo risposta e margine.
+    # RAM/tempo possono ridurlo nel router; qui resta il massimo onesto.
+    leaf_room = usable - answer_tokens - max(64, usable // 10)
+    leaf_coeff = max(0.10, min(0.85, leaf_room / usable)) if usable else 0.35
+    leaf_tokens = max(180, int(usable * leaf_coeff))
+    leaf_chars = int(leaf_tokens * cpt)
     # Parametri derivati linearmente da usable (senza soglie hardcoded)
     max_hops = max(5, min(8, int(9 - (usable / 1000))))
     max_calls = max(1, min(3, int(1 + usable / 3000)))
@@ -2213,7 +2311,7 @@ def matrioska_profile(client=None, chars_per_token=None):
         "source": source, "n_ctx": n_ctx, "cognitive_limit": cog,
         "raw_window": int(raw), "reserve": reserve, "usable_budget": usable,
         "index_budget": index_budget, "max_children": int(max_children),
-        "max_facts_per_summary": int(max_facts), "leaf_max_tokens": int(leaf_tokens),
+        "max_facts_per_summary": int(max_facts), "leaf_max_tokens": int(leaf_tokens), "leaf_coeff": float(leaf_coeff),
         "leaf_max_chars": leaf_chars, "answer_tokens": int(answer_tokens),
         "max_hops": int(max_hops), "max_calls": int(max_calls),
         "chars_per_token": float(cpt),
@@ -2243,6 +2341,8 @@ def prepare_matrioska_tree(document, session, tree=None, client=None,
         fact_counts[f["tipo"]] = fact_counts.get(f["tipo"], 0) + 1
     signal_rank = {t: i for i, t in enumerate(sorted(fact_counts, key=lambda t: (fact_counts[t], t)))}
     leaves = []
+    # id -> (prima foglia, ultima foglia, primo char, ultimo char) coperti dal nodo
+    spans: Dict[str, Tuple[int, int, int, int]] = {}
     for i, ch in enumerate(chunks):
         node_id = "leaf_%04d" % i
         meta = etichetta(ch.text, name="document.txt")
@@ -2257,17 +2357,20 @@ def prepare_matrioska_tree(document, session, tree=None, client=None,
             summary = block + (" | " + summary if summary else "")
         leaves.append(DocNode(id=node_id, label="Section %d (chars %d-%d)" % (i, ch.start, ch.end),
                               summary=summary, text=ch.text, tokens=ch.token_count_estimate(), children=[]))
+        spans[node_id] = (i, i, ch.start, ch.end)
     current_level = leaves
     level_num = 0
     while len(current_level) > max_children:
+        level_num += 1
         next_level = []
-        for i in range(0, len(current_level), max_children):
+        for gidx, i in enumerate(range(0, len(current_level), max_children)):
             group = current_level[i:i + max_children]
-            level_num += 1
-            container_id = "cont_%d_%03d" % (level_num, i // max_children)
-            first_label = group[0].label.split("(")[0].strip()
-            last_label = group[-1].label.split("(")[0].strip()
-            container_label = "Container (%s ... %s)" % (first_label, last_label)
+            lo, _, clo, _ = spans[group[0].id]
+            _, hi, _, chi = spans[group[-1].id]
+            container_id = "cont_L%d_%03d_%04d-%04d" % (level_num, gidx, lo, hi)
+            container_label = "Container level %d, group %d: leaves %d-%d (chars %d-%d)" % (
+                level_num, gidx, lo, hi, clo, chi)
+            spans[container_id] = (lo, hi, clo, chi)
             container_facts = []
             for child in group:
                 if "KEY -> " in child.summary:

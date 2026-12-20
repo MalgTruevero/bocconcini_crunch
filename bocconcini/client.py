@@ -186,7 +186,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "5.0.2"
+__version__ = "5.0.4"
 __all__ = [
     "Chunk", "ChatReply", "ModelError", "TokenCounter", "TokenCounterLike",
     "estimate_tokens", "detect_kind", "iter_chunks", "split_text", "split_thinking", "strip_thinking",
@@ -1044,6 +1044,17 @@ def calcola_timeout_adattivo(prompt_tokens: int = 0, max_tokens: int = 512, temp
     return float(min(massimo, max(minimo, total)))
 
 
+class SpeedLearner:
+    def __init__(self,prefill_tps=6.0,gen_tps=2.0,alpha=0.35):
+        self.prefill_tps=float(prefill_tps); self.gen_tps=float(gen_tps); self.alpha=float(alpha); self.samples=0; self.err=0.5
+    def observe(self,prompt_tokens,gen_tokens,prefill_s,gen_s):
+        if prompt_tokens and prefill_s: self.prefill_tps=(1-self.alpha)*self.prefill_tps+self.alpha*(prompt_tokens/prefill_s)
+        if gen_tokens and gen_s: self.gen_tps=(1-self.alpha)*self.gen_tps+self.alpha*(gen_tokens/gen_s)
+        self.samples+=1
+    def predict(self,prompt_tokens,max_out):
+        base=prompt_tokens/max(self.prefill_tps,0.01)+max_out/max(self.gen_tps,0.01)
+        return base, base*(1.5+min(1.5,self.err))+30.0
+
 def calcola_spazio_rimasto(prompt_base: str, base_url: str = DEFAULT_BASE_URL, margine_sicurezza: float = 0.85,
                            token_counter: Optional[Any] = None, kind: str = "text", *,
                            n_ctx: Optional[int] = None, riserva_risposta: int = 400,
@@ -1601,7 +1612,15 @@ class _Guard:
         while not self._stop.wait(self.interval):
             now = time.monotonic()
             if self.deadline and now - self.t0 > self.deadline:
-                self.abort("total timeout of %.0fs exceeded" % self.deadline)
+                alive=False
+                try: alive=bool(self.probe()) if self.probe else False
+                except Exception: alive=False
+                if alive:
+                    log.warning("REMLOG deadline_exceeded deadline=%.0fs elapsed=%.0fs probe=alive extending", self.deadline, now-self.t0)
+                    self.t0=now; fails=0; continue
+                fails+=1
+                if fails < self.max_failures: continue
+                log.warning("REMLOG deadline_abort deadline=%.0fs elapsed=%.0fs probe=failed fails=%d", self.deadline, now-self.t0, fails); self.abort("total timeout of %.0fs exceeded and server probe failed" % self.deadline)
                 return
             if now - self.last < self.idle_limit or self.probe is None:
                 fails = 0
@@ -1781,6 +1800,69 @@ class _Call:
     on_partial: Optional[Callable[[str], None]] = None
     continua: bool = True
     continuation_context: str = "auto"      # "full" | "light" | "auto"
+
+
+# ----------------------------------------------------------------------------
+# Matrioska: deterministic parents, leaf checkpoints, strong error cut
+# ----------------------------------------------------------------------------
+_STRONG_ERROR_KINDS = frozenset(("connection", "http", "server", "busy",
+                                 "context_overflow", "cognitive_overflow"))
+
+
+def _merge_leaf_group(group: List[str]) -> str:
+    """Deterministic parent: union of the children, identical lines deduped.
+
+    Order and source headers are preserved; nothing is reworded or dropped
+    except exact duplicates (the overlap between adjacent leaves).
+    """
+    seen: set = set()
+    out: List[str] = []
+    for node in group:
+        for ln in str(node).split("\n"):
+            k = " ".join(ln.split())
+            if k:
+                if k in seen:
+                    continue
+                seen.add(k)
+            out.append(ln)
+    return "\n".join(out).strip()
+
+
+def _matrioska_dir() -> Optional[Path]:
+    try:
+        env = os.environ.get("BOCCONCINI_CACHE")
+        if env:
+            return Path(env) / "matrioska"
+        prof = _profile_path()
+        base = prof.parent if prof is not None else Path.home() / ".cache" / "bocconcini"
+        return base / "matrioska"
+    except Exception:
+        return None
+
+
+def _rss_bytes() -> Optional[int]:
+    try:
+        from .ram_guard import read_rss_status
+        return int(read_rss_status()["rss_bytes"] or 0)
+    except Exception:
+        return None
+
+
+def _cut_strong(exc: "ModelError", nodes: List[str], meta: Dict[str, Any]) -> None:
+    """Fail fast on a strong error; completed leaves stay in the checkpoint.
+
+    The partial reply is attached to the exception so the caller can see what
+    was already extracted instead of losing it.
+    """
+    if getattr(exc, "kind", "") not in _STRONG_ERROR_KINDS:
+        return
+    if exc.reply is None:
+        partial = ChatReply(text="\n\n".join(nodes), finish_reason="error")
+        partial.meta.update(meta)
+        partial.meta["stopped"] = "error: %s" % exc.kind
+        exc.reply = partial
+    log.warning("matrioska cut on strong error (%s): %d leaves kept in checkpoint",
+                exc.kind, len(nodes))
 
 
 class LlamaCppClient:
@@ -3154,6 +3236,294 @@ class LlamaCppClient:
         except Exception as exc:
             log.warning("cannot spill the answer (%s): keeping it in memory", exc)
 
+
+    def _matrioska_if_needed(self, msgs, temperature, max_tokens, thinking, strip_thinking,
+                              extra, timeout, stream, continua, on_partial, blocca_altri,
+                              timeout_attesa, max_total_tokens, max_turns):
+        """One door: direct if it fits the measured cognitive window, else Matrioska.
+
+        Only plain text calls are routed. Tool/agent calls keep their existing
+        state machine. Leaves keep source ids and a SHORT output cap; parents
+        are a deterministic Python union (dedup of identical lines) whenever the
+        result already fits the answer budget, a model aggregation otherwise;
+        originals are never compressed away by Python. Every completed leaf is
+        checkpointed atomically (ram_guard): a strong error cuts the run at once
+        and the next identical call resumes an INTERRUPTED run from the
+        checkpoint (a completed run is marked complete and never replayed). The leaf cost
+        coefficient is learned from observed RSS deltas per prompt/output tokens.
+        BOCCONCINI_NO_CHECKPOINT=1 disables checkpoint load/save.
+        """
+        if getattr(self, "_in_matrioska", False) or not msgs:
+            return None
+        if any(m.get("role") not in ("system", "user") or m.get("tool_calls") for m in msgs):
+            return None
+        cog = 0 if os.environ.get("BOCCONCINI_NO_COGNITIVE") == "1" else (self._cog_stored() or 0)
+        if not cog:
+            return None
+        ptoks = self._prompt_tokens(msgs)
+        if ptoks <= cog:
+            return None
+        system = "\n\n".join(_as_text(m.get("content")) for m in msgs if m.get("role") == "system")
+        users = [_as_text(m.get("content")) for m in msgs if m.get("role") == "user"]
+        if not users:
+            return None
+        text = "\n\n".join(users)
+        from .memory import matrioska_profile
+        profile = matrioska_profile(self)
+        head, sep, body = text.partition("\n\n")
+        if sep and body.strip() and estimate_tokens(head) <= profile["index_budget"]:
+            instruction, document = head.strip(), body
+        else:
+            instruction = "Answer the request using ALL parts of the document. Do not invent."
+            document = text
+        reserve = int(max_tokens or profile["answer_tokens"])
+        ram_meta = {}
+        cost_model = None
+        try:
+            from .ram_guard import read_memory_snapshot, LeafCostModel, PlannerConfig, decide_execution_plan
+            try:
+                cdir = _matrioska_dir()
+                cm_path = cdir / "cost_model.json" if cdir is not None else None
+                if cm_path is not None and cm_path.exists():
+                    cost_model = LeafCostModel.from_dict(json.loads(cm_path.read_text(encoding="utf-8")))
+            except Exception:
+                cost_model = None
+            cost_model = cost_model or LeafCostModel()
+            snap = read_memory_snapshot()
+            plan = decide_execution_plan(prompt_tokens=ptoks, output_tokens=reserve, snapshot=snap, model=cost_model, config=PlannerConfig())
+            ram_ratio = snap.mem_available_bytes / max(1, snap.mem_total_bytes)
+            text_ratio = min(1.0, ptoks / max(1, cog))
+            coeff = max(0.10, min(0.85, (profile["usable_budget"] - reserve) / max(1, profile["usable_budget"]) * (0.35 + 0.65 * ram_ratio) / (0.65 + 0.35 * text_ratio)))
+            ram_meta = {"ram_plan": plan.mode.value, "ram_parts": plan.num_parts, "ram_available": snap.mem_available_bytes, "ram_degraded": plan.degraded_mode, "leaf_coeff_dynamic": coeff, "ram_ratio": ram_ratio, "text_ratio": text_ratio, "cost_model_factor": cost_model.learned_factor, "cost_model_samples": cost_model.sample_count}
+            ram_leaf_cap = max(64, int(profile["usable_budget"] * coeff))
+        except Exception as e:
+            ram_meta = {"ram_error": str(e)}
+            ram_leaf_cap = profile["leaf_max_tokens"]
+        leaf_budget = min(ram_leaf_cap,
+                          profile["usable_budget"] - estimate_tokens(system) - estimate_tokens(instruction))
+        if leaf_budget <= 0:
+            return None
+        # Foglie a output corto: meta' del budget di risposta, mai sotto 64 token.
+        leaf_out = max(64, reserve // 2)
+        # Checkpoint foglia. La chiave del job NON dipende dalla RAM del momento:
+        # il run interrotto salva il proprio leaf_budget e la ripresa riusa quello,
+        # cosi' le foglie (e i loro id) restano identiche anche se la RAM cambia.
+        work_parts, completed, cp_path, job_id, job_key = None, {}, None, "", ""
+        cp_old = None
+        resumed = 0
+        if os.environ.get("BOCCONCINI_NO_CHECKPOINT") != "1":
+            try:
+                from .ram_guard import load_checkpoint, LeafCostModel
+                job_key = hashlib.blake2b(json.dumps(
+                    {"document": document, "instruction": instruction, "system": system,
+                     "temperature": temperature, "reserve": reserve, "leaf_out": leaf_out,
+                     "leaf_max_chars": profile["leaf_max_chars"], "cpt": profile["chars_per_token"]},
+                    sort_keys=True, ensure_ascii=False).encode("utf-8", "replace"), digest_size=12).hexdigest()
+                cdir = _matrioska_dir()
+                if cdir is not None:
+                    cp_path = cdir / (job_key + ".json")
+                    try:
+                        old = load_checkpoint(cp_path)
+                    except Exception:
+                        old = None
+                    if old and not old.get("complete") and old.get("job_key") == job_key:
+                        cp_old = old
+                        try:
+                            cost_model = LeafCostModel.from_dict(old.get("cost_model") or {})
+                        except Exception:
+                            pass
+                        lb = int(old.get("leaf_budget") or 0)
+                        if lb > 0:
+                            leaf_budget = lb
+            except Exception as exc:
+                log.debug("matrioska checkpoint unavailable (%s)", exc)
+                cp_path, cp_old = None, None
+        chunks = split_text(document, max_tokens=leaf_budget, max_chars=profile["leaf_max_chars"],
+                            min_chars=max(1, profile["leaf_max_chars"] // 8),
+                            overlap=max(1, profile["leaf_max_chars"] // 10))
+        if len(chunks) < 2:
+            return None
+        covered = set()
+        for i, ch in enumerate(chunks):
+            if ch.start <= (max(covered) + 1 if covered else 0):
+                covered.update(range(ch.start, ch.end))
+        coverage = (len(covered) / len(document)) if document else 1.0
+        log.warning("REMLOG matrioska_start leaves=%d coverage=%.3f prompt_tokens=%d cog=%d ts=%.3f", len(chunks), coverage, ptoks, cog, time.time())
+        if cp_path is not None:
+            try:
+                from .ram_guard import build_work_parts, compute_job_id
+                payloads = [{"i": i, "start": ch.start, "end": ch.end, "text": ch.text,
+                             "instruction": instruction, "system": system,
+                             "temperature": temperature, "leaf_out": leaf_out}
+                            for i, ch in enumerate(chunks, 1)]
+                work_parts = build_work_parts(payloads, total_output_tokens=leaf_out,
+                                              chars_per_token=profile["chars_per_token"])
+                job_id = compute_job_id(work_parts, namespace="bocconcini.matrioska")
+                if cp_old is not None and cp_old.get("job_id") == job_id \
+                        and int(cp_old.get("total_parts") or 0) == len(work_parts):
+                    completed = dict(cp_old.get("completed_parts") or {})
+            except Exception as exc:
+                log.debug("matrioska checkpoint unavailable (%s)", exc)
+                work_parts, completed = None, {}
+        if cost_model is None:
+            try:
+                from .ram_guard import LeafCostModel
+                cost_model = LeafCostModel()
+            except Exception:
+                cost_model = None
+
+        def _save_cp(done=False):
+            if cp_path is None or work_parts is None:
+                return
+            try:
+                from .ram_guard import save_checkpoint
+                state = {"job_key": job_key, "job_id": job_id, "leaf_budget": leaf_budget,
+                         "total_parts": len(work_parts),
+                         "completed_parts": completed, "complete": bool(done)}
+                if cost_model is not None:
+                    state["cost_model"] = cost_model.to_dict()
+                save_checkpoint(cp_path, state)
+                if cost_model is not None:
+                    cm = cp_path.parent / "cost_model.json"
+                    tmp = cm.with_name(cm.name + ".tmp")
+                    tmp.write_text(json.dumps(cost_model.to_dict()), encoding="utf-8")
+                    os.replace(str(tmp), str(cm))
+            except Exception as exc:
+                log.debug("matrioska checkpoint not saved (%s)", exc)
+
+        self._in_matrioska = True
+        try:
+            nodes = []
+            leaves_trunc = 0
+            for i, ch in enumerate(chunks, 1):
+                part = work_parts[i - 1] if work_parts is not None else None
+                if part is not None:
+                    entry = completed.get(part.part_id)
+                    if isinstance(entry, dict) and isinstance(entry.get("result"), str):
+                        nodes.append(entry["result"])
+                        resumed += 1
+                        continue
+                prompt = (instruction + "\n\n[MATRIOSKA LEAF %d/%d | source chars %d-%d]\n" % (i, len(chunks), ch.start, ch.end)
+                          + "Use ONLY this part. Extract every relevant fact faithfully, keep dates/names/numbers, "
+                          + "mark uncertainty, do not invent. If nothing relevant, say NONE.\n\n" + ch.text)
+                rss0 = _rss_bytes()
+                try:
+                    r = self.chat_full(prompt=prompt, system=system, temperature=temperature,
+                                       max_tokens=leaf_out, thinking=thinking, strip_thinking=strip_thinking,
+                                       extra=extra, timeout=timeout, stream=stream, auto_reduce=False,
+                                       continua=continua, on_partial=None, blocca_altri=blocca_altri,
+                                       timeout_attesa=timeout_attesa, max_total_tokens=max_total_tokens,
+                                       max_turns=max_turns)
+                except ModelError as exc:
+                    _cut_strong(exc, nodes, {"route": "matrioska", "leaves": len(chunks),
+                                           "leaves_done": len(nodes),
+                                           "checkpoint_path": str(cp_path) if cp_path else ""})
+                    raise
+                text = "[LEAF %d chars %d-%d]\n%s" % (i, ch.start, ch.end, r.text.strip())
+                if getattr(r, "finish_reason", "") == "length":
+                    leaves_trunc += 1
+                nodes.append(text)
+                if part is not None:
+                    rss1 = _rss_bytes()
+                    if cost_model is not None and rss0 is not None and rss1 is not None and rss1 > rss0:
+                        try:
+                            cost_model = cost_model.observe(part.prompt_tokens, leaf_out, rss1 - rss0)
+                        except Exception:
+                            pass
+                    completed[part.part_id] = {"result": text, "references": [part.part_id]}
+                    _save_cp()
+            level = 0
+            det_parents = 0
+            while len(nodes) > 1:
+                level += 1
+                parents, group = [], []
+                for node in nodes:
+                    trial = group + [node]
+                    joined = "\n\n".join(trial)
+                    if group and (len(group) >= profile["max_children"] or
+                                  estimate_tokens(system + instruction + joined) > profile["usable_budget"]):
+                        parents.append(group); group = [node]
+                    else:
+                        group = trial
+                if group:
+                    parents.append(group)
+                force_model = len(parents) == len(nodes)
+                if force_model:
+                    # One node alone is too large: split that node text again.
+                    parents = [[n] for n in nodes]
+                log.warning("MATRIOSKA parents_total=%d level=%d nodes=%d", len(parents), level, len(nodes))
+                new_nodes = []
+                for i, group in enumerate(parents, 1):
+                    # Genitore deterministico quando possibile: unione senza
+                    # modello se il risultato entra gia' nel budget di risposta.
+                    if not force_model:
+                        if len(group) == 1 and estimate_tokens(group[0]) <= reserve:
+                            new_nodes.append(group[0])
+                            continue
+                        merged = _merge_leaf_group(group)
+                        if estimate_tokens(merged) <= reserve:
+                            new_nodes.append(merged)
+                            det_parents += 1
+                            continue
+                    joined = "\n\n".join(group)
+                    prompt = (instruction + "\n\n[MATRIOSKA PARENT level %d group %d/%d]\n" % (level, i, len(parents))
+                              + "Aggregate ALL sibling findings below. Keep every relevant fact, resolve conflicts "
+                              + "by declaring them, preserve source leaf ids, do not invent, do not drop duplicates "
+                              + "unless identical.\n\n" + joined)
+                    if estimate_tokens(system + prompt) > cog:
+                        sub = split_text(joined, max_tokens=leaf_budget, max_chars=profile["leaf_max_chars"],
+                                         min_chars=max(1, profile["leaf_max_chars"] // 8),
+                                         overlap=max(1, profile["leaf_max_chars"] // 10))
+                        parts = []
+                        for j, ch in enumerate(sub, 1):
+                            sp = (instruction + "\n\n[MATRIOSKA PARENT-PART %d/%d]\n" % (j, len(sub))
+                                  + "Keep every relevant fact and source id. Do not invent.\n\n" + ch.text)
+                            try:
+                                rr = self.chat_full(prompt=sp, system=system, temperature=temperature,
+                                                    max_tokens=reserve, thinking=thinking, strip_thinking=strip_thinking,
+                                                    extra=extra, timeout=timeout, stream=stream, auto_reduce=False,
+                                                    continua=continua, on_partial=None, blocca_altri=blocca_altri,
+                                                    timeout_attesa=timeout_attesa, max_total_tokens=max_total_tokens,
+                                                    max_turns=max_turns)
+                            except ModelError as exc:
+                                _cut_strong(exc, nodes, {"route": "matrioska", "leaves": len(chunks),
+                                                       "leaves_done": len(nodes), "level": level,
+                                                       "checkpoint_path": str(cp_path) if cp_path else ""})
+                                raise
+                            parts.append(rr.text.strip())
+                        new_nodes.append("\n\n".join(parts))
+                    else:
+                        try:
+                            r = self.chat_full(prompt=prompt, system=system, temperature=temperature,
+                                               max_tokens=max_tokens, thinking=thinking, strip_thinking=strip_thinking,
+                                               extra=extra, timeout=timeout, stream=stream, auto_reduce=False,
+                                               continua=continua, on_partial=on_partial if len(parents) == 1 else None,
+                                               blocca_altri=blocca_altri, timeout_attesa=timeout_attesa,
+                                               max_total_tokens=max_total_tokens, max_turns=max_turns)
+                        except ModelError as exc:
+                            _cut_strong(exc, nodes, {"route": "matrioska", "leaves": len(chunks),
+                                                   "leaves_done": len(nodes), "level": level,
+                                                   "checkpoint_path": str(cp_path) if cp_path else ""})
+                            raise
+                        new_nodes.append(r.text.strip())
+                nodes = new_nodes
+                if level > profile["max_hops"] * profile["max_calls"]:
+                    raise ModelError("Matrioska did not converge", kind="cognitive_overflow")
+            reply = ChatReply(text=nodes[0] if nodes else "", finish_reason="stop")
+            reply.meta.update({"route": "matrioska", "cognitive_limit": cog, "prompt_tokens": ptoks,
+                               "leaves": len(chunks), "levels": level, "coverage": coverage, **ram_meta,
+                               "leaf_output_cap": leaf_out, "leaves_truncated": leaves_trunc,
+                               "parents_deterministic": det_parents, "checkpoint_resumed": resumed,
+                               "checkpoint_path": str(cp_path) if cp_path else None,
+                               "cost_model_factor": getattr(cost_model, "learned_factor", None),
+                               "cost_model_samples": getattr(cost_model, "sample_count", None),
+                               "profile": profile})
+            _save_cp(True)
+            reply.ha_json_nel_testo, reply.json_nel_testo = _json_in_text(reply.text)
+            return reply
+        finally:
+            self._in_matrioska = False
+
     def chat_full(self, prompt: str = "", system: str = "", temperature: float = 0.7, *,
                   messages: Optional[List[Dict[str, Any]]] = None,
                   tools: Optional[List[Dict[str, Any]]] = None, max_tokens: Optional[int] = None,
@@ -3188,6 +3558,13 @@ class LlamaCppClient:
             else:
                 msgs.insert(0, {"role": "system", "content": self.action_hint})
         cont = (self.flavor != "openai") if continua is None else bool(continua)
+        if not tools and not force_action:
+            routed = self._matrioska_if_needed(msgs, temperature, max_tokens, thinking, strip_thinking,
+                                               extra, timeout, stream, cont, on_partial, blocca_altri,
+                                               timeout_attesa, max_total_tokens, max_turns)
+            if routed is not None:
+                self._spill(routed)
+                return routed
         c = _Call(msgs, temperature, tools, tool_choice, max_tokens, max_total_tokens, max_turns, thinking,
                   bool(strip_thinking), extra, timeout, bool(stream), on_partial, cont,
                   continuation_context)

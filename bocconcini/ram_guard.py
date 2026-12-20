@@ -1,0 +1,1732 @@
+"""Guardia RAM zero dipendenze per esecuzione adattiva a pezzi con checkpoint atomici.
+
+Funzionalita principali:
+- Lettura di /proc/meminfo (memoria disponibile e swap), /proc/self/status (VmRSS)
+  e, se presente e leggibile, PSI memoria (/proc/pressure/memory).
+- Lock multi-processo atomico ("una REM sola") basato su flock POSIX (senza unlink
+  del file di lock al rilascio, con rilascio automatico del kernel su crash).
+- Stima prudenziale del picco di memoria di una foglia da token prompt/output e
+  coefficiente appreso aggiornabile tramite osservazioni reali.
+- Decisione adattiva tra esecuzione intera ("intera"), divisione in 2 tempi
+  ("2_tempi") o in piu pezzi ("piu_pezzi") combinando RAM e PSI, senza mai
+  rifiutare ne troncare l'input.
+- Salvataggio atomico del checkpoint dopo ogni pezzo completato.
+- Ripresa idempotente dopo interruzione senza duplicare l'esecuzione dei pezzi.
+- Unione deterministica e priva di duplicati dei riferimenti prodotti dai pezzi.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from enum import Enum
+import errno
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - fallback solo su piattaforme non POSIX
+    fcntl = None  # type: ignore[assignment]
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+from typing import Any, TypeVar
+
+T = TypeVar("T")
+
+SCHEMA_VERSION = 1
+DEFAULT_MEMINFO_PATH = "/proc/meminfo"
+DEFAULT_STATUS_PATH = "/proc/self/status"
+DEFAULT_PSI_MEMORY_PATH = "/proc/pressure/memory"
+DEFAULT_LOCK_POLL_INTERVAL_SECONDS = 0.05
+
+_UNIT_MULTIPLIERS: dict[str, int] = {
+    "": 1,
+    "b": 1,
+    "kb": 1024,
+    "kib": 1024,
+    "mb": 1024**2,
+    "mib": 1024**2,
+    "gb": 1024**3,
+    "gib": 1024**3,
+    "tb": 1024**4,
+    "tib": 1024**4,
+}
+
+_PROC_KV_RE = re.compile(r"^([A-Za-z0-9_()]+):\s+(\d+)(?:\s+([A-Za-z]+))?\s*$")
+_PSI_LINE_RE = re.compile(
+    r"^(some|full)\s+avg10=([0-9]+(?:\.[0-9]+)?)\s+avg60=([0-9]+(?:\.[0-9]+)?)"
+    r"\s+avg300=([0-9]+(?:\.[0-9]+)?)\s+total=([0-9]+)\s*$"
+)
+
+
+class RamGuardError(RuntimeError):
+    """Errore base del modulo ram_guard."""
+
+
+class ProcReadError(RamGuardError):
+    """Errore durante la lettura o il parsing di file /proc."""
+
+
+class CheckpointError(RamGuardError):
+    """Errore di lettura, integrita o compatibilita del checkpoint."""
+
+
+class RemLockError(RamGuardError):
+    """Errore base per la gestione del lock multi-processo REM."""
+
+
+class LockAlreadyHeldError(RemLockError):
+    """Sollevato quando un'altra REM detiene gia il lock esclusivo."""
+
+
+class PlanMode(str, Enum):
+    """Modalita di esecuzione scelta in base al budget di memoria."""
+
+    WHOLE = "intera"
+    TWO_PASS = "2_tempi"
+    MULTI_PART = "piu_pezzi"
+
+
+class PsiLevel(str, Enum):
+    """Livello qualitativo della pressione memoria PSI."""
+
+    NONE = "none"
+    LOW = "low"
+    ELEVATED = "elevated"
+    HIGH = "high"
+    CRITICAL = "critical"
+
+
+@dataclass(frozen=True)
+class PsiEntry:
+    """Singola riga ('some' o 'full') di /proc/pressure/memory."""
+
+    avg10: float
+    avg60: float
+    avg300: float
+    total_us: int
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("avg10", self.avg10),
+            ("avg60", self.avg60),
+            ("avg300", self.avg300),
+        ):
+            if not math.isfinite(value) or value < 0.0 or value > 100.0:
+                raise ValueError(f"{name} deve essere un numero finito in [0, 100]")
+        if self.total_us < 0:
+            raise ValueError("total_us deve essere >= 0")
+
+
+@dataclass(frozen=True)
+class MemoryPsi:
+    """Lettura PSI della memoria da /proc/pressure/memory."""
+
+    some: PsiEntry | None = None
+    full: PsiEntry | None = None
+    source: str = DEFAULT_PSI_MEMORY_PATH
+
+    @property
+    def some_peak_pct(self) -> float:
+        if self.some is None:
+            return 0.0
+        return max(self.some.avg10, self.some.avg60)
+
+    @property
+    def full_peak_pct(self) -> float:
+        if self.full is None:
+            return 0.0
+        return max(self.full.avg10, self.full.avg60)
+
+
+@dataclass(frozen=True)
+class PsiAssessment:
+    """Valutazione sintetica dell'impatto PSI sul budget e sul partizionamento."""
+
+    level: PsiLevel
+    budget_factor: float
+    min_parts: int
+    some_pct: float
+    full_pct: float
+    reason: str
+
+
+@dataclass(frozen=True)
+class MemorySnapshot:
+    """Istantanea della memoria di sistema, RSS del processo e PSI opzionale."""
+
+    mem_total_bytes: int
+    mem_available_bytes: int
+    swap_total_bytes: int
+    swap_free_bytes: int
+    rss_bytes: int
+    hwm_bytes: int | None = None
+    psi: MemoryPsi | None = None
+
+    @property
+    def swap_used_bytes(self) -> int:
+        return max(0, self.swap_total_bytes - self.swap_free_bytes)
+
+    @property
+    def mem_available_mib(self) -> float:
+        return self.mem_available_bytes / (1024**2)
+
+    @property
+    def swap_free_mib(self) -> float:
+        return self.swap_free_bytes / (1024**2)
+
+    @property
+    def rss_mib(self) -> float:
+        return self.rss_bytes / (1024**2)
+
+
+@dataclass(frozen=True)
+class PeakEstimate:
+    """Dettaglio della stima del picco di memoria di una singola foglia."""
+
+    prompt_tokens: int
+    output_tokens: int
+    base_overhead_bytes: int
+    prompt_bytes: float
+    output_bytes: float
+    raw_bytes: float
+    learned_factor: float
+    safety_factor: float
+    estimated_peak_bytes: int
+
+
+@dataclass(frozen=True)
+class LeafCostModel:
+    """Modello lineare con fattore moltiplicativo appreso per il picco di una foglia."""
+
+    base_overhead_bytes: int = 8 * 1024 * 1024
+    bytes_per_prompt_token: float = 4096.0
+    bytes_per_output_token: float = 8192.0
+    learned_factor: float = 1.0
+    safety_factor: float = 1.25
+    sample_count: int = 0
+    ewma_alpha_up: float = 0.40
+    ewma_alpha_down: float = 0.15
+    min_learned_factor: float = 0.5
+    max_learned_factor: float = 16.0
+
+    def __post_init__(self) -> None:
+        if self.base_overhead_bytes < 0:
+            raise ValueError("base_overhead_bytes deve essere >= 0")
+        if self.bytes_per_prompt_token < 0 or self.bytes_per_output_token < 0:
+            raise ValueError("I coefficienti per token devono essere >= 0")
+        if self.learned_factor <= 0:
+            raise ValueError("learned_factor deve essere > 0")
+        if self.safety_factor < 1.0:
+            raise ValueError("safety_factor deve essere >= 1.0")
+        if self.sample_count < 0:
+            raise ValueError("sample_count deve essere >= 0")
+        if not (0.0 < self.ewma_alpha_up <= 1.0):
+            raise ValueError("ewma_alpha_up deve essere in (0, 1]")
+        if not (0.0 < self.ewma_alpha_down <= 1.0):
+            raise ValueError("ewma_alpha_down deve essere in (0, 1]")
+        if self.min_learned_factor <= 0 or self.max_learned_factor < self.min_learned_factor:
+            raise ValueError("Limiti learned_factor non validi")
+
+    def raw_estimate_bytes(self, prompt_tokens: int, output_tokens: int) -> tuple[float, float, float]:
+        if prompt_tokens < 0 or output_tokens < 0:
+            raise ValueError("prompt_tokens e output_tokens devono essere >= 0")
+        prompt_bytes = prompt_tokens * self.bytes_per_prompt_token
+        output_bytes = output_tokens * self.bytes_per_output_token
+        raw = self.base_overhead_bytes + prompt_bytes + output_bytes
+        return prompt_bytes, output_bytes, raw
+
+    def estimate_peak(self, prompt_tokens: int, output_tokens: int) -> PeakEstimate:
+        """Stima il picco di memoria (in byte) per una foglia."""
+        prompt_bytes, output_bytes, raw = self.raw_estimate_bytes(prompt_tokens, output_tokens)
+        peak = int(math.ceil(raw * self.learned_factor * self.safety_factor))
+        return PeakEstimate(
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+            base_overhead_bytes=self.base_overhead_bytes,
+            prompt_bytes=prompt_bytes,
+            output_bytes=output_bytes,
+            raw_bytes=raw,
+            learned_factor=self.learned_factor,
+            safety_factor=self.safety_factor,
+            estimated_peak_bytes=peak,
+        )
+
+    def observe(
+        self,
+        prompt_tokens: int,
+        output_tokens: int,
+        observed_peak_bytes: int,
+    ) -> LeafCostModel:
+        """Restituisce un nuovo modello con learned_factor aggiornato in modo asimmetrico."""
+        if observed_peak_bytes < 0:
+            raise ValueError("observed_peak_bytes deve essere >= 0")
+        _, _, raw = self.raw_estimate_bytes(prompt_tokens, output_tokens)
+        if raw <= 0:
+            return LeafCostModel(
+                base_overhead_bytes=self.base_overhead_bytes,
+                bytes_per_prompt_token=self.bytes_per_prompt_token,
+                bytes_per_output_token=self.bytes_per_output_token,
+                learned_factor=self.learned_factor,
+                safety_factor=self.safety_factor,
+                sample_count=self.sample_count + 1,
+                ewma_alpha_up=self.ewma_alpha_up,
+                ewma_alpha_down=self.ewma_alpha_down,
+                min_learned_factor=self.min_learned_factor,
+                max_learned_factor=self.max_learned_factor,
+            )
+
+        observed_ratio = observed_peak_bytes / raw
+        if self.sample_count == 0:
+            updated_factor = observed_ratio
+        else:
+            alpha = self.ewma_alpha_up if observed_ratio > self.learned_factor else self.ewma_alpha_down
+            updated_factor = (1.0 - alpha) * self.learned_factor + alpha * observed_ratio
+
+        clamped = min(self.max_learned_factor, max(self.min_learned_factor, updated_factor))
+        return LeafCostModel(
+            base_overhead_bytes=self.base_overhead_bytes,
+            bytes_per_prompt_token=self.bytes_per_prompt_token,
+            bytes_per_output_token=self.bytes_per_output_token,
+            learned_factor=round(clamped, 6),
+            safety_factor=self.safety_factor,
+            sample_count=self.sample_count + 1,
+            ewma_alpha_up=self.ewma_alpha_up,
+            ewma_alpha_down=self.ewma_alpha_down,
+            min_learned_factor=self.min_learned_factor,
+            max_learned_factor=self.max_learned_factor,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "base_overhead_bytes": self.base_overhead_bytes,
+            "bytes_per_prompt_token": self.bytes_per_prompt_token,
+            "bytes_per_output_token": self.bytes_per_output_token,
+            "learned_factor": self.learned_factor,
+            "safety_factor": self.safety_factor,
+            "sample_count": self.sample_count,
+            "ewma_alpha_up": self.ewma_alpha_up,
+            "ewma_alpha_down": self.ewma_alpha_down,
+            "min_learned_factor": self.min_learned_factor,
+            "max_learned_factor": self.max_learned_factor,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LeafCostModel:
+        return cls(
+            base_overhead_bytes=int(data["base_overhead_bytes"]),
+            bytes_per_prompt_token=float(data["bytes_per_prompt_token"]),
+            bytes_per_output_token=float(data["bytes_per_output_token"]),
+            learned_factor=float(data["learned_factor"]),
+            safety_factor=float(data["safety_factor"]),
+            sample_count=int(data.get("sample_count", 0)),
+            ewma_alpha_up=float(data.get("ewma_alpha_up", 0.40)),
+            ewma_alpha_down=float(data.get("ewma_alpha_down", 0.15)),
+            min_learned_factor=float(data.get("min_learned_factor", 0.5)),
+            max_learned_factor=float(data.get("max_learned_factor", 16.0)),
+        )
+
+
+@dataclass(frozen=True)
+class PlannerConfig:
+    """Configurazione del budget RAM+PSI per il pianificatore adattivo."""
+
+    max_ram_fraction: float = 0.65
+    swap_weight: float = 0.0
+    reserve_bytes: int = 32 * 1024 * 1024
+    rss_limit_bytes: int | None = None
+    output_scales_with_parts: bool = True
+    per_part_output_overhead_tokens: int = 0
+    min_chunk_tokens: int = 1
+    max_parts: int | None = None
+    psi_some_elevated_pct: float = 10.0
+    psi_some_high_pct: float = 40.0
+    psi_full_elevated_pct: float = 2.0
+    psi_full_high_pct: float = 15.0
+    psi_high_budget_factor: float = 0.35
+    psi_min_budget_factor: float = 0.15
+    psi_force_split_on_high: bool = True
+    psi_force_multi_part_on_critical: bool = True
+
+    def __post_init__(self) -> None:
+        if not (0.0 < self.max_ram_fraction <= 1.0):
+            raise ValueError("max_ram_fraction deve essere in (0, 1]")
+        if not (0.0 <= self.swap_weight <= 1.0):
+            raise ValueError("swap_weight deve essere in [0, 1]")
+        if self.reserve_bytes < 0:
+            raise ValueError("reserve_bytes deve essere >= 0")
+        if self.rss_limit_bytes is not None and self.rss_limit_bytes <= 0:
+            raise ValueError("rss_limit_bytes deve essere > 0 o None")
+        if self.per_part_output_overhead_tokens < 0:
+            raise ValueError("per_part_output_overhead_tokens deve essere >= 0")
+        if self.min_chunk_tokens < 1:
+            raise ValueError("min_chunk_tokens deve essere >= 1")
+        if self.max_parts is not None and self.max_parts < 1:
+            raise ValueError("max_parts deve essere >= 1 o None")
+        if not (0.0 <= self.psi_some_elevated_pct < self.psi_some_high_pct <= 100.0):
+            raise ValueError("Soglie psi_some non valide")
+        if not (0.0 <= self.psi_full_elevated_pct < self.psi_full_high_pct <= 100.0):
+            raise ValueError("Soglie psi_full non valide")
+        if not (0.0 < self.psi_min_budget_factor <= self.psi_high_budget_factor <= 1.0):
+            raise ValueError("Fattori budget PSI non validi")
+
+
+@dataclass(frozen=True)
+class ExecutionPlan:
+    """Piano di esecuzione restituito da decide_execution_plan."""
+
+    mode: PlanMode
+    num_parts: int
+    budget_bytes: int
+    whole_peak_bytes: int
+    per_part_peak_bytes: int
+    prompt_tokens_per_part: int
+    output_tokens_per_part: int
+    degraded_mode: bool
+    reason: str
+    snapshot: MemorySnapshot
+    psi_level: str = PsiLevel.NONE.value
+    psi_budget_factor: float = 1.0
+
+
+@dataclass(frozen=True)
+class WorkPart:
+    """Singolo pezzo deterministico derivato dalla partizione di un job."""
+
+    index: int
+    total_parts: int
+    part_id: str
+    payload: Any
+    payload_sha256: str
+    prompt_tokens: int
+    output_tokens: int
+
+
+@dataclass(frozen=True)
+class PartOutcome:
+    """Risultato prodotto dal worker per un singolo pezzo."""
+
+    result: Any
+    references: tuple[Any, ...] = ()
+    observed_peak_bytes: int | None = None
+
+
+@dataclass(frozen=True)
+class MergedReferences:
+    """Riferimenti uniti in modo deterministico con provenienza ordinata."""
+
+    references: tuple[Any, ...]
+    provenance: dict[str, tuple[str, ...]]
+
+
+@dataclass(frozen=True)
+class ExecutionResult:
+    """Esito completo dell'esecuzione con checkpoint e unione riferimenti."""
+
+    job_id: str
+    plan: ExecutionPlan
+    results: tuple[Any, ...]
+    merged_references: tuple[Any, ...]
+    reference_provenance: dict[str, tuple[str, ...]]
+    executed_part_ids: tuple[str, ...]
+    skipped_part_ids: tuple[str, ...]
+    checkpoint_path: Path
+    cost_model: LeafCostModel
+    lock_path: Path | None = None
+
+
+def _parse_proc_bytes(path: str | os.PathLike[str]) -> dict[str, int]:
+    try:
+        content = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ProcReadError(f"Impossibile leggere {path}: {exc}") from exc
+
+    values: dict[str, int] = {}
+    for line in content.splitlines():
+        match = _PROC_KV_RE.match(line.strip())
+        if not match:
+            continue
+        key, raw_num, raw_unit = match.groups()
+        unit = (raw_unit or "").lower()
+        multiplier = _UNIT_MULTIPLIERS.get(unit)
+        if multiplier is None:
+            continue
+        values[key] = int(raw_num) * multiplier
+    return values
+
+
+def read_meminfo(path: str | os.PathLike[str] = DEFAULT_MEMINFO_PATH) -> dict[str, int]:
+    """Legge /proc/meminfo e restituisce i valori principali in byte."""
+    raw = _parse_proc_bytes(path)
+    if not raw:
+        raise ProcReadError(f"Nessun campo valido trovato in {path}")
+
+    mem_total = raw.get("MemTotal")
+    if mem_total is None:
+        raise ProcReadError(f"Campo MemTotal mancante in {path}")
+
+    if "MemAvailable" in raw:
+        mem_available = raw["MemAvailable"]
+    elif "MemFree" in raw:
+        mem_available = raw["MemFree"] + raw.get("Buffers", 0) + raw.get("Cached", 0)
+    else:
+        raise ProcReadError(f"Campi MemAvailable e MemFree mancanti in {path}")
+
+    swap_total = raw.get("SwapTotal", 0)
+    swap_free = raw.get("SwapFree", 0)
+
+    return {
+        "mem_total_bytes": mem_total,
+        "mem_available_bytes": min(mem_available, mem_total) if mem_total > 0 else mem_available,
+        "swap_total_bytes": swap_total,
+        "swap_free_bytes": min(swap_free, swap_total) if swap_total > 0 else swap_free,
+    }
+
+
+def read_rss_status(path: str | os.PathLike[str] = DEFAULT_STATUS_PATH) -> dict[str, int | None]:
+    """Legge VmRSS (e opzionalmente VmHWM) da /proc/self/status in byte."""
+    raw = _parse_proc_bytes(path)
+    if "VmRSS" not in raw:
+        raise ProcReadError(f"Campo VmRSS mancante in {path}")
+    return {
+        "rss_bytes": raw["VmRSS"],
+        "hwm_bytes": raw.get("VmHWM"),
+    }
+
+
+def parse_psi_memory(
+    content: str,
+    source: str = DEFAULT_PSI_MEMORY_PATH,
+) -> MemoryPsi | None:
+    """Esegue il parsing del contenuto di /proc/pressure/memory.
+
+    Restituisce None se non contiene alcuna riga 'some' o 'full' valida.
+    """
+    some: PsiEntry | None = None
+    full: PsiEntry | None = None
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = _PSI_LINE_RE.match(line)
+        if not match:
+            continue
+        kind, avg10_s, avg60_s, avg300_s, total_s = match.groups()
+        try:
+            entry = PsiEntry(
+                avg10=float(avg10_s),
+                avg60=float(avg60_s),
+                avg300=float(avg300_s),
+                total_us=int(total_s),
+            )
+        except ValueError:
+            continue
+        if kind == "some":
+            some = entry
+        elif kind == "full":
+            full = entry
+
+    if some is None and full is None:
+        return None
+    return MemoryPsi(some=some, full=full, source=source)
+
+
+def read_memory_psi(
+    path: str | os.PathLike[str] = DEFAULT_PSI_MEMORY_PATH,
+) -> MemoryPsi | None:
+    """Legge /proc/pressure/memory se presente e leggibile; altrimenti None.
+
+    Su sistemi senza PSI o con permessi negati (es. Android/Termux) non solleva
+    eccezioni e consente la degradazione pulita alla sola lettura RAM.
+    """
+    try:
+        content = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return parse_psi_memory(content, source=str(path))
+
+
+def assess_psi_pressure(
+    psi: MemoryPsi | None,
+    config: PlannerConfig | None = None,
+) -> PsiAssessment:
+    """Valuta il fattore di riduzione budget e il numero minimo di pezzi da PSI."""
+    cfg = config or PlannerConfig()
+    if psi is None or (psi.some is None and psi.full is None):
+        return PsiAssessment(
+            level=PsiLevel.NONE,
+            budget_factor=1.0,
+            min_parts=1,
+            some_pct=0.0,
+            full_pct=0.0,
+            reason="PSI memoria non disponibile; decisione basata solo su RAM",
+        )
+
+    some_pct = psi.some_peak_pct
+    full_pct = psi.full_peak_pct
+
+    if some_pct <= cfg.psi_some_elevated_pct:
+        some_factor = 1.0
+    elif some_pct < cfg.psi_some_high_pct:
+        ratio = (some_pct - cfg.psi_some_elevated_pct) / (
+            cfg.psi_some_high_pct - cfg.psi_some_elevated_pct
+        )
+        some_factor = 1.0 - ratio * (1.0 - cfg.psi_high_budget_factor)
+    else:
+        tail_span = 100.0 - cfg.psi_some_high_pct
+        if tail_span <= 0.0:
+            some_factor = cfg.psi_min_budget_factor
+        else:
+            tail_ratio = min(1.0, (some_pct - cfg.psi_some_high_pct) / tail_span)
+            some_factor = cfg.psi_high_budget_factor - tail_ratio * (
+                cfg.psi_high_budget_factor - cfg.psi_min_budget_factor
+            )
+
+    if full_pct <= cfg.psi_full_elevated_pct:
+        full_factor = 1.0
+    elif full_pct < cfg.psi_full_high_pct:
+        ratio = (full_pct - cfg.psi_full_elevated_pct) / (
+            cfg.psi_full_high_pct - cfg.psi_full_elevated_pct
+        )
+        full_factor = 1.0 - ratio * (1.0 - cfg.psi_min_budget_factor)
+    else:
+        full_factor = cfg.psi_min_budget_factor
+
+    budget_factor = round(
+        max(cfg.psi_min_budget_factor, min(1.0, max(min(some_factor, full_factor), cfg.psi_high_budget_factor if some_pct >= cfg.psi_some_high_pct or full_pct >= cfg.psi_full_high_pct else 0.0))),
+        6,
+    )
+
+    if full_pct >= cfg.psi_full_high_pct:
+        min_parts = (
+            3
+            if cfg.psi_force_multi_part_on_critical
+            else (2 if cfg.psi_force_split_on_high else 1)
+        )
+        return PsiAssessment(
+            level=PsiLevel.CRITICAL,
+            budget_factor=budget_factor,
+            min_parts=min_parts,
+            some_pct=some_pct,
+            full_pct=full_pct,
+            reason=(
+                f"PSI memoria critico (full={full_pct:.2f}%, some={some_pct:.2f}%): "
+                f"budget x{budget_factor:.2f}"
+            ),
+        )
+
+    if some_pct >= cfg.psi_some_high_pct:
+        min_parts = 2 if cfg.psi_force_split_on_high else 1
+        return PsiAssessment(
+            level=PsiLevel.HIGH,
+            budget_factor=budget_factor,
+            min_parts=min_parts,
+            some_pct=some_pct,
+            full_pct=full_pct,
+            reason=(
+                f"PSI memoria alto (some={some_pct:.2f}%, full={full_pct:.2f}%): "
+                f"budget x{budget_factor:.2f}"
+            ),
+        )
+
+    if some_pct > cfg.psi_some_elevated_pct or full_pct > cfg.psi_full_elevated_pct:
+        return PsiAssessment(
+            level=PsiLevel.ELEVATED,
+            budget_factor=budget_factor,
+            min_parts=1,
+            some_pct=some_pct,
+            full_pct=full_pct,
+            reason=(
+                f"PSI memoria elevato (some={some_pct:.2f}%, full={full_pct:.2f}%): "
+                f"budget x{budget_factor:.2f}"
+            ),
+        )
+
+    return PsiAssessment(
+        level=PsiLevel.LOW,
+        budget_factor=1.0,
+        min_parts=1,
+        some_pct=some_pct,
+        full_pct=full_pct,
+        reason=f"PSI memoria basso (some={some_pct:.2f}%, full={full_pct:.2f}%)",
+    )
+
+
+def read_memory_snapshot(
+    meminfo_path: str | os.PathLike[str] = DEFAULT_MEMINFO_PATH,
+    status_path: str | os.PathLike[str] = DEFAULT_STATUS_PATH,
+    psi_path: str | os.PathLike[str] | None = DEFAULT_PSI_MEMORY_PATH,
+) -> MemorySnapshot:
+    """Raccoglie un'istantanea completa da meminfo, status e PSI (se presente)."""
+    mem = read_meminfo(meminfo_path)
+    rss = read_rss_status(status_path)
+    psi = read_memory_psi(psi_path) if psi_path is not None else None
+    return MemorySnapshot(
+        mem_total_bytes=mem["mem_total_bytes"],
+        mem_available_bytes=mem["mem_available_bytes"],
+        swap_total_bytes=mem["swap_total_bytes"],
+        swap_free_bytes=mem["swap_free_bytes"],
+        rss_bytes=int(rss["rss_bytes"] or 0),
+        hwm_bytes=rss["hwm_bytes"],
+        psi=psi,
+    )
+
+
+def estimate_tokens(text: str, chars_per_token: float = 4.0) -> int:
+    """Stima deterministica dei token da una stringa di testo."""
+    if chars_per_token <= 0:
+        raise ValueError("chars_per_token deve essere > 0")
+    if not text:
+        return 0
+    return max(1, int(math.ceil(len(text) / chars_per_token)))
+
+
+def compute_effective_budget_bytes(
+    snapshot: MemorySnapshot,
+    config: PlannerConfig | None = None,
+) -> int:
+    """Calcola il budget incrementale in byte disponibile per una foglia (RAM + PSI)."""
+    cfg = config or PlannerConfig()
+    ram_budget = int(snapshot.mem_available_bytes * cfg.max_ram_fraction)
+    swap_budget = int(snapshot.swap_free_bytes * cfg.swap_weight)
+    psi_info = assess_psi_pressure(snapshot.psi, cfg)
+    scaled_budget = int((ram_budget + swap_budget) * psi_info.budget_factor)
+    budget = scaled_budget - cfg.reserve_bytes
+    if cfg.rss_limit_bytes is not None:
+        budget = min(budget, cfg.rss_limit_bytes - snapshot.rss_bytes)
+    return budget
+
+
+def _part_tokens(
+    prompt_tokens: int,
+    output_tokens: int,
+    num_parts: int,
+    config: PlannerConfig,
+) -> tuple[int, int]:
+    p_part = int(math.ceil(prompt_tokens / num_parts)) if prompt_tokens > 0 else 0
+    if num_parts == 1 or not config.output_scales_with_parts:
+        o_part = output_tokens
+    else:
+        o_part = (
+            int(math.ceil(output_tokens / num_parts)) if output_tokens > 0 else 0
+        ) + config.per_part_output_overhead_tokens
+    return p_part, o_part
+
+
+def decide_execution_plan(
+    prompt_tokens: int,
+    output_tokens: int,
+    snapshot: MemorySnapshot,
+    model: LeafCostModel | None = None,
+    config: PlannerConfig | None = None,
+    max_split_units: int | None = None,
+) -> ExecutionPlan:
+    """Decide se eseguire intera, in 2 tempi o in piu pezzi usando RAM+PSI.
+
+    Garanzia: restituisce sempre un piano valido con num_parts >= 1 senza mai
+    rifiutare ne troncare l'input. Se la pressione RAM/PSI impedisce di rispettare
+    il budget o il numero minimo di pezzi, imposta degraded_mode=True.
+    """
+    if prompt_tokens < 0 or output_tokens < 0:
+        raise ValueError("prompt_tokens e output_tokens devono essere >= 0")
+    if max_split_units is not None and max_split_units < 1:
+        raise ValueError("max_split_units deve essere >= 1 o None")
+
+    cost_model = model or LeafCostModel()
+    cfg = config or PlannerConfig()
+    psi_info = assess_psi_pressure(snapshot.psi, cfg)
+    budget = compute_effective_budget_bytes(snapshot, cfg)
+    psi_suffix = (
+        f" [{psi_info.reason}]"
+        if psi_info.level in (PsiLevel.ELEVATED, PsiLevel.HIGH, PsiLevel.CRITICAL)
+        else ""
+    )
+
+    whole_est = cost_model.estimate_peak(prompt_tokens, output_tokens)
+
+    if psi_info.min_parts <= 1 and budget > 0 and whole_est.estimated_peak_bytes <= budget:
+        return ExecutionPlan(
+            mode=PlanMode.WHOLE,
+            num_parts=1,
+            budget_bytes=budget,
+            whole_peak_bytes=whole_est.estimated_peak_bytes,
+            per_part_peak_bytes=whole_est.estimated_peak_bytes,
+            prompt_tokens_per_part=prompt_tokens,
+            output_tokens_per_part=output_tokens,
+            degraded_mode=False,
+            reason=f"Picco stimato della foglia intera entro il budget disponibile{psi_suffix}",
+            snapshot=snapshot,
+            psi_level=psi_info.level.value,
+            psi_budget_factor=psi_info.budget_factor,
+        )
+
+    # Limite superiore sensato di partizione senza mai perdere unita.
+    token_cap = max(1, int(math.ceil(max(prompt_tokens, 1) / cfg.min_chunk_tokens)))
+    hard_cap = token_cap
+    if max_split_units is not None:
+        hard_cap = min(hard_cap, max_split_units)
+    if cfg.max_parts is not None:
+        hard_cap = min(hard_cap, cfg.max_parts)
+    hard_cap = max(1, hard_cap)
+
+    if hard_cap == 1:
+        return ExecutionPlan(
+            mode=PlanMode.WHOLE,
+            num_parts=1,
+            budget_bytes=budget,
+            whole_peak_bytes=whole_est.estimated_peak_bytes,
+            per_part_peak_bytes=whole_est.estimated_peak_bytes,
+            prompt_tokens_per_part=prompt_tokens,
+            output_tokens_per_part=output_tokens,
+            degraded_mode=True,
+            reason=f"Input indivisibile: eseguita intera in modalita degradata senza rifiuto{psi_suffix}",
+            snapshot=snapshot,
+            psi_level=psi_info.level.value,
+            psi_budget_factor=psi_info.budget_factor,
+        )
+
+    # Prova prima 2 tempi (solo se PSI non richiede almeno 3 pezzi).
+    p2, o2 = _part_tokens(prompt_tokens, output_tokens, 2, cfg)
+    est2 = cost_model.estimate_peak(p2, o2)
+    if psi_info.min_parts <= 2 and budget > 0 and est2.estimated_peak_bytes <= budget:
+        if whole_est.estimated_peak_bytes > budget:
+            why = "Foglia intera oltre budget; divisione in 2 tempi sufficiente"
+        else:
+            why = "Pressione PSI alta: divisione cautelativa in 2 tempi"
+        return ExecutionPlan(
+            mode=PlanMode.TWO_PASS,
+            num_parts=2,
+            budget_bytes=budget,
+            whole_peak_bytes=whole_est.estimated_peak_bytes,
+            per_part_peak_bytes=est2.estimated_peak_bytes,
+            prompt_tokens_per_part=p2,
+            output_tokens_per_part=o2,
+            degraded_mode=False,
+            reason=f"{why}{psi_suffix}",
+            snapshot=snapshot,
+            psi_level=psi_info.level.value,
+            psi_budget_factor=psi_info.budget_factor,
+        )
+
+    if hard_cap == 2:
+        degraded = (
+            budget <= 0
+            or est2.estimated_peak_bytes > budget
+            or psi_info.min_parts > 2
+        )
+        return ExecutionPlan(
+            mode=PlanMode.TWO_PASS,
+            num_parts=2,
+            budget_bytes=budget,
+            whole_peak_bytes=whole_est.estimated_peak_bytes,
+            per_part_peak_bytes=est2.estimated_peak_bytes,
+            prompt_tokens_per_part=p2,
+            output_tokens_per_part=o2,
+            degraded_mode=degraded,
+            reason=(
+                "Limite massimo a 2 pezzi raggiunto; esecuzione in modalita degradata "
+                f"senza troncare{psi_suffix}"
+            ),
+            snapshot=snapshot,
+            psi_level=psi_info.level.value,
+            psi_budget_factor=psi_info.budget_factor,
+        )
+
+    # Se il budget e <= 0 o nemmeno l'overhead base ci sta, si usa la granularita
+    # massima consentita (pezzi minimi) senza mai rifiutare ne troncare.
+    min_overhead_peak = cost_model.estimate_peak(0, 0).estimated_peak_bytes
+    if budget <= 0 or min_overhead_peak > budget:
+        pn, on = _part_tokens(prompt_tokens, output_tokens, hard_cap, cfg)
+        estn = cost_model.estimate_peak(pn, on)
+        return ExecutionPlan(
+            mode=PlanMode.TWO_PASS if hard_cap == 2 else PlanMode.MULTI_PART,
+            num_parts=hard_cap,
+            budget_bytes=budget,
+            whole_peak_bytes=whole_est.estimated_peak_bytes,
+            per_part_peak_bytes=estn.estimated_peak_bytes,
+            prompt_tokens_per_part=pn,
+            output_tokens_per_part=on,
+            degraded_mode=True,
+            reason=(
+                "Pressione RAM/PSI estrema: divisione nei pezzi minimi senza "
+                f"rifiutare ne troncare{psi_suffix}"
+            ),
+            snapshot=snapshot,
+            psi_level=psi_info.level.value,
+            psi_budget_factor=psi_info.budget_factor,
+        )
+
+    # Ricerca binaria del numero minimo di pezzi n in [3, hard_cap] che entra nel budget.
+    low, high = 3, hard_cap
+    best_n: int | None = None
+    best_est: PeakEstimate | None = None
+    best_tokens: tuple[int, int] = (0, 0)
+
+    while low <= high:
+        mid = (low + high) // 2
+        pm, om = _part_tokens(prompt_tokens, output_tokens, mid, cfg)
+        estm = cost_model.estimate_peak(pm, om)
+        if estm.estimated_peak_bytes <= budget:
+            best_n = mid
+            best_est = estm
+            best_tokens = (pm, om)
+            high = mid - 1
+        else:
+            low = mid + 1
+
+    if best_n is not None and best_est is not None:
+        why = (
+            f"Divisione adattiva in {best_n} pezzi entro il budget"
+            if psi_info.min_parts <= 2
+            else f"Pressione PSI critica: divisione cautelativa in {best_n} pezzi"
+        )
+        return ExecutionPlan(
+            mode=PlanMode.MULTI_PART,
+            num_parts=best_n,
+            budget_bytes=budget,
+            whole_peak_bytes=whole_est.estimated_peak_bytes,
+            per_part_peak_bytes=best_est.estimated_peak_bytes,
+            prompt_tokens_per_part=best_tokens[0],
+            output_tokens_per_part=best_tokens[1],
+            degraded_mode=False,
+            reason=f"{why}{psi_suffix}",
+            snapshot=snapshot,
+            psi_level=psi_info.level.value,
+            psi_budget_factor=psi_info.budget_factor,
+        )
+
+    # Nemmeno hard_cap rientra nel budget teorico: proseguiamo comunque senza rifiutare.
+    pn, on = _part_tokens(prompt_tokens, output_tokens, hard_cap, cfg)
+    estn = cost_model.estimate_peak(pn, on)
+    return ExecutionPlan(
+        mode=PlanMode.MULTI_PART,
+        num_parts=hard_cap,
+        budget_bytes=budget,
+        whole_peak_bytes=whole_est.estimated_peak_bytes,
+        per_part_peak_bytes=estn.estimated_peak_bytes,
+        prompt_tokens_per_part=pn,
+        output_tokens_per_part=on,
+        degraded_mode=True,
+        reason=(
+            f"Divisione massima in {hard_cap} pezzi applicata; stima per pezzo sopra budget "
+            f"ma esecuzione consentita senza rifiutare ne troncare{psi_suffix}"
+        ),
+        snapshot=snapshot,
+        psi_level=psi_info.level.value,
+        psi_budget_factor=psi_info.budget_factor,
+    )
+
+
+def split_items(items: Sequence[T], num_parts: int) -> list[list[T]]:
+    """Partiziona una sequenza in pezzi bilanciati senza perdere ne duplicare elementi."""
+    if num_parts < 1:
+        raise ValueError("num_parts deve essere >= 1")
+    seq = list(items)
+    if not seq:
+        return [[]]
+    actual_parts = min(num_parts, len(seq))
+    base, extra = divmod(len(seq), actual_parts)
+    parts: list[list[T]] = []
+    offset = 0
+    for idx in range(actual_parts):
+        size = base + (1 if idx < extra else 0)
+        parts.append(seq[offset : offset + size])
+        offset += size
+    return parts
+
+
+def split_text(text: str, num_parts: int) -> list[str]:
+    """Partiziona un testo senza troncare ne scartare alcun carattere.
+
+    Proprieta garantita: "".join(split_text(text, n)) == text.
+    Quando possibile preferisce confini newline o spazio vicini al punto ideale.
+    """
+    if num_parts < 1:
+        raise ValueError("num_parts deve essere >= 1")
+    if num_parts == 1 or len(text) <= 1:
+        return [text]
+
+    actual_parts = min(num_parts, len(text))
+    total_len = len(text)
+    parts: list[str] = []
+    start = 0
+
+    for idx in range(actual_parts - 1):
+        remaining_parts = actual_parts - idx
+        remaining_len = total_len - start
+        ideal = start + max(1, remaining_len // remaining_parts)
+        min_cut = start + 1
+        max_cut = total_len - (remaining_parts - 1)
+        target = min(max_cut, max(min_cut, ideal))
+
+        # Cerca un confine naturale in una finestra attorno al taglio ideale.
+        window = max(1, min(64, (remaining_len // remaining_parts) // 4))
+        lo = max(min_cut, target - window)
+        hi = min(max_cut, target + window)
+
+        chosen = target
+        for sep in ("\n", " ", "\t"):
+            best_pos: int | None = None
+            best_dist = window + 1
+            pos = text.find(sep, lo - 1, hi)
+            while pos != -1:
+                cut = pos + 1
+                if min_cut <= cut <= max_cut:
+                    dist = abs(cut - target)
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_pos = cut
+                pos = text.find(sep, pos + 1, hi)
+            if best_pos is not None:
+                chosen = best_pos
+                break
+
+        parts.append(text[start:chosen])
+        start = chosen
+
+    parts.append(text[start:])
+    return parts
+
+
+def _canonicalize_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _canonicalize_value(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_value(v) for v in value]
+    if isinstance(value, set):
+        return sorted((_canonicalize_value(v) for v in value), key=_reference_sort_key)
+    return value
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(
+        _canonicalize_value(value),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _normalize_reference(ref: Any) -> tuple[Any, str]:
+    if isinstance(ref, str):
+        normalized = ref.strip()
+        return normalized, _canonical_json(normalized)
+    canonical = _canonicalize_value(ref)
+    return canonical, _canonical_json(canonical)
+
+
+def _reference_sort_key(value: Any) -> tuple[int, str]:
+    if isinstance(value, str):
+        return (0, value)
+    if isinstance(value, bool):
+        return (1, "1" if value else "0")
+    if isinstance(value, (int, float)):
+        return (2, f"{value!r}")
+    return (3, _canonical_json(value))
+
+
+def merge_references_with_provenance(
+    part_references: Mapping[str, Sequence[Any]] | Sequence[Sequence[Any]],
+) -> MergedReferences:
+    """Unisce e deduplica riferimenti in modo deterministico con provenienza."""
+    items_by_key: dict[str, Any] = {}
+    provenance_sets: dict[str, set[str]] = {}
+
+    if isinstance(part_references, Mapping):
+        entries = list(part_references.items())
+    else:
+        entries = [(f"part_{idx:06d}", refs) for idx, refs in enumerate(part_references)]
+
+    for source_id, refs in entries:
+        source_key = str(source_id)
+        for ref in refs:
+            if isinstance(ref, str) and not ref.strip():
+                continue
+            normalized, ref_key = _normalize_reference(ref)
+            if ref_key not in items_by_key:
+                items_by_key[ref_key] = normalized
+                provenance_sets[ref_key] = set()
+            provenance_sets[ref_key].add(source_key)
+
+    sorted_keys = sorted(
+        items_by_key.keys(),
+        key=lambda k: _reference_sort_key(items_by_key[k]),
+    )
+    ordered_refs = tuple(items_by_key[k] for k in sorted_keys)
+    ordered_prov = {k: tuple(sorted(provenance_sets[k])) for k in sorted_keys}
+    return MergedReferences(references=ordered_refs, provenance=ordered_prov)
+
+
+def merge_references(
+    part_references: Mapping[str, Sequence[Any]] | Sequence[Sequence[Any]],
+) -> list[Any]:
+    """Unisce e deduplica riferimenti in una lista ordinata deterministicamente."""
+    return list(merge_references_with_provenance(part_references).references)
+
+
+def build_work_parts(
+    payloads: Sequence[Any],
+    total_output_tokens: int = 0,
+    chars_per_token: float = 4.0,
+    config: PlannerConfig | None = None,
+) -> list[WorkPart]:
+    """Costruisce WorkPart con ID deterministici e hash SHA-256 per ogni payload."""
+    cfg = config or PlannerConfig()
+    total = len(payloads)
+    if total == 0:
+        raise ValueError("payloads non puo essere vuoto")
+
+    parts: list[WorkPart] = []
+    for idx, payload in enumerate(payloads):
+        serialized = payload if isinstance(payload, str) else _canonical_json(payload)
+        payload_hash = _sha256_text(serialized)
+        part_id = f"p{idx:06d}-{payload_hash[:12]}"
+        p_tokens = estimate_tokens(serialized, chars_per_token=chars_per_token)
+        if total == 1 or not cfg.output_scales_with_parts:
+            o_tokens = total_output_tokens
+        else:
+            o_tokens = (
+                int(math.ceil(total_output_tokens / total)) if total_output_tokens > 0 else 0
+            ) + cfg.per_part_output_overhead_tokens
+        parts.append(
+            WorkPart(
+                index=idx,
+                total_parts=total,
+                part_id=part_id,
+                payload=payload,
+                payload_sha256=payload_hash,
+                prompt_tokens=p_tokens,
+                output_tokens=o_tokens,
+            )
+        )
+    return parts
+
+
+def compute_job_id(parts: Sequence[WorkPart], namespace: str = "ram_guard") -> str:
+    """Calcola un job_id deterministico dal manifest dei pezzi."""
+    manifest = {
+        "namespace": namespace,
+        "total_parts": len(parts),
+        "parts": [
+            {
+                "index": part.index,
+                "part_id": part.part_id,
+                "payload_sha256": part.payload_sha256,
+            }
+            for part in parts
+        ],
+    }
+    return _sha256_text(_canonical_json(manifest))[:24]
+
+
+def _checkpoint_integrity_hash(payload: Mapping[str, Any]) -> str:
+    unsigned = {k: v for k, v in payload.items() if k != "integrity_sha256"}
+    return _sha256_text(_canonical_json(unsigned))
+
+
+def _fsync_directory(directory: Path) -> None:
+    if not hasattr(os, "O_DIRECTORY"):
+        return
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def atomic_write_json(path: str | os.PathLike[str], data: Mapping[str, Any]) -> None:
+    """Scrive un file JSON in modo atomico (file temporaneo + fsync + os.replace)."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(data, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+        _fsync_directory(target.parent)
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def save_checkpoint(path: str | os.PathLike[str], state: Mapping[str, Any]) -> dict[str, Any]:
+    """Firma con integrity_sha256 e salva atomicamente lo stato del checkpoint."""
+    record = dict(state)
+    record["schema_version"] = SCHEMA_VERSION
+    record["updated_at"] = _utc_now_iso()
+    record["integrity_sha256"] = _checkpoint_integrity_hash(record)
+    atomic_write_json(path, record)
+    return record
+
+
+def load_checkpoint(path: str | os.PathLike[str]) -> dict[str, Any] | None:
+    """Carica e verifica un checkpoint JSON. Restituisce None se il file non esiste."""
+    target = Path(path)
+    if not target.exists():
+        return None
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CheckpointError(f"Checkpoint non leggibile o corrotto ({target}): {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise CheckpointError(f"Formato checkpoint non valido ({target})")
+    if data.get("schema_version") != SCHEMA_VERSION:
+        raise CheckpointError(
+            f"Versione schema checkpoint non supportata: {data.get('schema_version')}"
+        )
+
+    expected_hash = data.get("integrity_sha256")
+    actual_hash = _checkpoint_integrity_hash(data)
+    if not isinstance(expected_hash, str) or expected_hash != actual_hash:
+        raise CheckpointError(f"Checksum di integrita del checkpoint non valido ({target})")
+
+    completed = data.get("completed_parts")
+    if not isinstance(completed, dict):
+        raise CheckpointError(f"Campo completed_parts mancante o non valido ({target})")
+    return data
+
+
+def _coerce_outcome(raw: Any) -> PartOutcome:
+    if isinstance(raw, PartOutcome):
+        return raw
+    if isinstance(raw, Mapping) and "result" in raw:
+        refs = raw.get("references", ())
+        obs = raw.get("observed_peak_bytes")
+        return PartOutcome(
+            result=raw["result"],
+            references=tuple(refs),
+            observed_peak_bytes=int(obs) if obs is not None else None,
+        )
+    return PartOutcome(result=raw, references=())
+
+
+def _write_fd_json(fd: int, payload: Mapping[str, Any]) -> None:
+    encoded = (json.dumps(payload, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.ftruncate(fd, 0)
+    view = memoryview(encoded)
+    written = 0
+    while written < len(encoded):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("Scrittura incompleta sul file di lock")
+        written += n
+    os.fsync(fd)
+
+
+def read_lock_holder(lock_path: str | os.PathLike[str]) -> dict[str, Any] | None:
+    """Legge in modo best-effort i metadati del detentore corrente del lock."""
+    target = Path(lock_path)
+    try:
+        raw = target.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+class RemLock:
+    """Lock esclusivo multi-processo atomico ("una REM sola").
+
+    Su sistemi POSIX utilizza `fcntl.flock(LOCK_EX | LOCK_NB)` su un file di lock
+    persistente (mai rimosso al rilascio per evitare race condition su inode) con
+    verifica inode post-lock. Se il processo detentore termina bruscamente (es.
+    SIGKILL), il kernel rilascia automaticamente il lock.
+
+    Su piattaforme prive di `fcntl`, ripiega sulla creazione atomica
+    `O_CREAT | O_EXCL` (senza rilascio automatico in caso di crash).
+    """
+
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        timeout_seconds: float = 0.0,
+        poll_interval_seconds: float = DEFAULT_LOCK_POLL_INTERVAL_SECONDS,
+        owner: str | None = None,
+        job_id: str | None = None,
+    ) -> None:
+        if timeout_seconds < 0:
+            raise ValueError("timeout_seconds deve essere >= 0")
+        if poll_interval_seconds <= 0:
+            raise ValueError("poll_interval_seconds deve essere > 0")
+        self.path = Path(path)
+        self.timeout_seconds = float(timeout_seconds)
+        self.poll_interval_seconds = float(poll_interval_seconds)
+        self.owner = owner
+        self.job_id = job_id
+        self._fd: int | None = None
+        self._using_fallback_excl = False
+        self._metadata: dict[str, Any] = {}
+
+    @property
+    def is_held(self) -> bool:
+        return self._fd is not None
+
+    def _build_metadata(self, status: str = "held", **extra: Any) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "status": status,
+            "pid": os.getpid(),
+            "owner": self.owner,
+            "job_id": self.job_id,
+            "acquired_at": self._metadata.get("acquired_at") or _utc_now_iso(),
+        }
+        meta.update(extra)
+        return meta
+
+    def _format_held_error(self) -> LockAlreadyHeldError:
+        holder = read_lock_holder(self.path)
+        if holder and holder.get("status") == "held":
+            pid = holder.get("pid")
+            job_id = holder.get("job_id")
+            since = holder.get("acquired_at")
+            return LockAlreadyHeldError(
+                f"Lock REM gia detenuto ({self.path}): pid={pid}, job_id={job_id}, since={since}"
+            )
+        return LockAlreadyHeldError(f"Lock REM gia detenuto ({self.path})")
+
+    def acquire(self) -> RemLock:
+        if self._fd is not None:
+            raise RemLockError(f"Lock gia acquisito da questa istanza ({self.path})")
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + self.timeout_seconds
+        cloexec = getattr(os, "O_CLOEXEC", 0)
+
+        while True:
+            fd: int | None = None
+            try:
+                if fcntl is not None:
+                    fd = os.open(
+                        str(self.path),
+                        os.O_CREAT | os.O_RDWR | cloexec,
+                        0o600,
+                    )
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError as exc:
+                        if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                            os.close(fd)
+                            fd = None
+                            if time.monotonic() >= deadline:
+                                raise self._format_held_error() from exc
+                            time.sleep(min(self.poll_interval_seconds, max(0.001, deadline - time.monotonic())))
+                            continue
+                        raise
+
+                    # Verifica che il file non sia stato rimosso/sostituito prima dell'acquisizione.
+                    try:
+                        fd_stat = os.fstat(fd)
+                        path_stat = os.stat(self.path)
+                    except FileNotFoundError:
+                        os.close(fd)
+                        fd = None
+                        continue
+                    if (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino):
+                        os.close(fd)
+                        fd = None
+                        continue
+
+                    self._using_fallback_excl = False
+                else:  # pragma: no cover - fallback non POSIX
+                    try:
+                        fd = os.open(
+                            str(self.path),
+                            os.O_CREAT | os.O_EXCL | os.O_RDWR | cloexec,
+                            0o600,
+                        )
+                    except FileExistsError as exc:
+                        if time.monotonic() >= deadline:
+                            raise self._format_held_error() from exc
+                        time.sleep(min(self.poll_interval_seconds, max(0.001, deadline - time.monotonic())))
+                        continue
+                    self._using_fallback_excl = True
+
+                self._fd = fd
+                self._metadata = self._build_metadata(status="held", acquired_at=_utc_now_iso())
+                _write_fd_json(fd, self._metadata)
+                return self
+            except Exception:
+                if fd is not None and self._fd is None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                raise
+
+    def update_metadata(self, **fields: Any) -> None:
+        if self._fd is None:
+            raise RemLockError(f"Impossibile aggiornare metadati: lock non acquisito ({self.path})")
+        if "job_id" in fields:
+            self.job_id = fields["job_id"]
+        if "owner" in fields:
+            self.owner = fields["owner"]
+        self._metadata = self._build_metadata(status="held", **fields)
+        _write_fd_json(self._fd, self._metadata)
+
+    def release(self) -> None:
+        fd = self._fd
+        if fd is None:
+            return
+        self._fd = None
+        try:
+            released = dict(self._metadata)
+            released["status"] = "released"
+            released["released_at"] = _utc_now_iso()
+            try:
+                _write_fd_json(fd, released)
+            except OSError:
+                pass
+            if fcntl is not None and not self._using_fallback_excl:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            if self._using_fallback_excl:  # pragma: no cover - fallback non POSIX
+                try:
+                    os.unlink(self.path)
+                except OSError:
+                    pass
+
+    def __enter__(self) -> RemLock:
+        return self.acquire()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
+def _run_with_checkpoint_locked(
+    text_or_items: str | Sequence[Any],
+    worker: Callable[[WorkPart], PartOutcome | Any],
+    cp_path: Path,
+    *,
+    output_tokens: int,
+    model: LeafCostModel | None,
+    config: PlannerConfig | None,
+    meminfo_path: str | os.PathLike[str],
+    status_path: str | os.PathLike[str],
+    psi_path: str | os.PathLike[str] | None,
+    snapshot: MemorySnapshot | None,
+    chars_per_token: float,
+    namespace: str,
+    plan_override: ExecutionPlan | None,
+    active_lock: RemLock | None,
+) -> ExecutionResult:
+    cfg = config or PlannerConfig()
+    initial_model = model or LeafCostModel()
+
+    existing_cp = load_checkpoint(cp_path)
+    if existing_cp is not None and model is None and "cost_model" in existing_cp:
+        active_model = LeafCostModel.from_dict(existing_cp["cost_model"])
+    else:
+        active_model = initial_model
+
+    if isinstance(text_or_items, str):
+        total_prompt_tokens = estimate_tokens(text_or_items, chars_per_token=chars_per_token)
+        max_split_units = max(1, len(text_or_items))
+    else:
+        seq = list(text_or_items)
+        if not seq:
+            raise ValueError("La sequenza di input non puo essere vuota")
+        serialized_all = [_canonical_json(item) if not isinstance(item, str) else item for item in seq]
+        total_prompt_tokens = sum(
+            estimate_tokens(s, chars_per_token=chars_per_token) for s in serialized_all
+        )
+        max_split_units = len(seq)
+
+    mem_snapshot = snapshot or read_memory_snapshot(
+        meminfo_path=meminfo_path,
+        status_path=status_path,
+        psi_path=psi_path,
+    )
+    psi_info = assess_psi_pressure(mem_snapshot.psi, cfg)
+
+    if plan_override is not None:
+        plan = plan_override
+    else:
+        # Se riprendiamo un checkpoint compatibile gia avviato, manteniamo il suo num_parts
+        # per garantire coerenza degli ID dei pezzi tra run interrotte e riprese.
+        plan = decide_execution_plan(
+            prompt_tokens=total_prompt_tokens,
+            output_tokens=output_tokens,
+            snapshot=mem_snapshot,
+            model=active_model,
+            config=cfg,
+            max_split_units=max_split_units,
+        )
+        if existing_cp is not None and "total_parts" in existing_cp:
+            try:
+                prev_parts = int(existing_cp["total_parts"])
+            except (TypeError, ValueError) as exc:
+                raise CheckpointError(
+                    f"Campo total_parts non valido nel checkpoint ({cp_path})"
+                ) from exc
+            if 1 <= prev_parts <= max_split_units and prev_parts != plan.num_parts:
+                p_tok, o_tok = _part_tokens(total_prompt_tokens, output_tokens, prev_parts, cfg)
+                est = active_model.estimate_peak(p_tok, o_tok)
+                prev_mode = (
+                    PlanMode.WHOLE
+                    if prev_parts == 1
+                    else (PlanMode.TWO_PASS if prev_parts == 2 else PlanMode.MULTI_PART)
+                )
+                resumed_degraded = (
+                    plan.budget_bytes <= 0
+                    or est.estimated_peak_bytes > plan.budget_bytes
+                    or (psi_info.min_parts > prev_parts and prev_parts < max_split_units)
+                )
+                plan = ExecutionPlan(
+                    mode=prev_mode,
+                    num_parts=prev_parts,
+                    budget_bytes=plan.budget_bytes,
+                    whole_peak_bytes=plan.whole_peak_bytes,
+                    per_part_peak_bytes=est.estimated_peak_bytes,
+                    prompt_tokens_per_part=p_tok,
+                    output_tokens_per_part=o_tok,
+                    degraded_mode=resumed_degraded,
+                    reason="Ripresa da checkpoint esistente con partizione originale invariata",
+                    snapshot=mem_snapshot,
+                    psi_level=psi_info.level.value,
+                    psi_budget_factor=psi_info.budget_factor,
+                )
+
+    if isinstance(text_or_items, str):
+        raw_payloads: list[Any] = split_text(text_or_items, plan.num_parts)
+    else:
+        raw_payloads = split_items(text_or_items, plan.num_parts)
+
+    parts = build_work_parts(
+        raw_payloads,
+        total_output_tokens=output_tokens,
+        chars_per_token=chars_per_token,
+        config=cfg,
+    )
+    job_id = compute_job_id(parts, namespace=namespace)
+    if active_lock is not None:
+        active_lock.update_metadata(job_id=job_id)
+
+    if existing_cp is not None:
+        if existing_cp.get("job_id") != job_id:
+            raise CheckpointError(
+                f"Checkpoint incompatibile: job_id atteso {job_id}, trovato {existing_cp.get('job_id')}"
+            )
+        completed_parts: dict[str, dict[str, Any]] = dict(existing_cp["completed_parts"])
+        # Verifica integrita dei pezzi gia completati.
+        parts_by_id = {p.part_id: p for p in parts}
+        for part_id, entry in completed_parts.items():
+            if part_id not in parts_by_id:
+                raise CheckpointError(f"Pezzo sconosciuto nel checkpoint: {part_id}")
+            if not isinstance(entry, dict):
+                raise CheckpointError(f"Voce checkpoint non valida per pezzo {part_id}")
+            if entry.get("payload_sha256") != parts_by_id[part_id].payload_sha256:
+                raise CheckpointError(f"Hash payload non corrispondente per pezzo {part_id}")
+    else:
+        completed_parts = {}
+
+    executed_ids: list[str] = []
+    skipped_ids: list[str] = []
+
+    for part in parts:
+        existing_entry = completed_parts.get(part.part_id)
+        if existing_entry is not None:
+            skipped_ids.append(part.part_id)
+            continue
+
+        before_rss: int | None = None
+        if snapshot is None:
+            try:
+                before_rss = read_rss_status(status_path)["rss_bytes"]
+            except ProcReadError:
+                before_rss = None
+
+        outcome = _coerce_outcome(worker(part))
+
+        observed_peak = outcome.observed_peak_bytes
+        if observed_peak is None and before_rss is not None:
+            try:
+                after_rss = read_rss_status(status_path)["rss_bytes"]
+                if after_rss is not None and after_rss > before_rss:
+                    observed_peak = int(after_rss - before_rss)
+            except ProcReadError:
+                pass
+
+        if observed_peak is not None and observed_peak >= 0:
+            active_model = active_model.observe(
+                prompt_tokens=part.prompt_tokens,
+                output_tokens=part.output_tokens,
+                observed_peak_bytes=observed_peak,
+            )
+
+        completed_parts[part.part_id] = {
+            "index": part.index,
+            "part_id": part.part_id,
+            "payload_sha256": part.payload_sha256,
+            "result": _canonicalize_value(outcome.result),
+            "references": [_canonicalize_value(r) for r in outcome.references],
+            "observed_peak_bytes": observed_peak,
+            "completed_at": _utc_now_iso(),
+        }
+        executed_ids.append(part.part_id)
+
+        save_checkpoint(
+            cp_path,
+            {
+                "job_id": job_id,
+                "status": "completed" if len(completed_parts) == len(parts) else "in_progress",
+                "plan_mode": plan.mode.value,
+                "psi_level": plan.psi_level,
+                "psi_budget_factor": plan.psi_budget_factor,
+                "total_parts": len(parts),
+                "completed_parts": completed_parts,
+                "cost_model": active_model.to_dict(),
+            },
+        )
+
+    # Garantisce la persistenza dello stato finale anche se tutti i pezzi erano gia in checkpoint.
+    if not cp_path.exists():
+        save_checkpoint(
+            cp_path,
+            {
+                "job_id": job_id,
+                "status": "completed",
+                "plan_mode": plan.mode.value,
+                "psi_level": plan.psi_level,
+                "psi_budget_factor": plan.psi_budget_factor,
+                "total_parts": len(parts),
+                "completed_parts": completed_parts,
+                "cost_model": active_model.to_dict(),
+            },
+        )
+
+    ordered_results = tuple(completed_parts[p.part_id]["result"] for p in parts)
+    refs_by_part = {p.part_id: completed_parts[p.part_id]["references"] for p in parts}
+    merged = merge_references_with_provenance(refs_by_part)
+
+    return ExecutionResult(
+        job_id=job_id,
+        plan=plan,
+        results=ordered_results,
+        merged_references=merged.references,
+        reference_provenance=merged.provenance,
+        executed_part_ids=tuple(executed_ids),
+        skipped_part_ids=tuple(skipped_ids),
+        checkpoint_path=cp_path,
+        cost_model=active_model,
+        lock_path=active_lock.path if active_lock is not None else None,
+    )
+
+
+def run_with_checkpoint(
+    text_or_items: str | Sequence[Any],
+    worker: Callable[[WorkPart], PartOutcome | Any],
+    checkpoint_path: str | os.PathLike[str],
+    output_tokens: int = 0,
+    model: LeafCostModel | None = None,
+    config: PlannerConfig | None = None,
+    meminfo_path: str | os.PathLike[str] = DEFAULT_MEMINFO_PATH,
+    status_path: str | os.PathLike[str] = DEFAULT_STATUS_PATH,
+    psi_path: str | os.PathLike[str] | None = DEFAULT_PSI_MEMORY_PATH,
+    snapshot: MemorySnapshot | None = None,
+    chars_per_token: float = 4.0,
+    namespace: str = "ram_guard",
+    plan_override: ExecutionPlan | None = None,
+    lock_path: str | os.PathLike[str] | None = None,
+    use_lock: bool = True,
+    lock_timeout_seconds: float = 0.0,
+    lock_poll_interval_seconds: float = DEFAULT_LOCK_POLL_INTERVAL_SECONDS,
+) -> ExecutionResult:
+    """Pianifica (RAM+PSI), acquisisce lock REM esclusivo, esegue con checkpoint atomico e unisce.
+
+    Con `use_lock=True` (predefinito), acquisisce un lock multi-processo atomico
+    prima di leggere o aggiornare il checkpoint, garantendo che una sola REM
+    esegua contemporaneamente sullo stesso `lock_path` (predefinito: `<checkpoint>.lock`).
+
+    In caso di interruzione (eccezione o terminazione forzata del processo), tutti i
+    pezzi gia completati restano salvati atomicamente e il kernel rilascia il lock.
+    Una chiamata successiva riprende dal primo pezzo mancante senza duplicare esecuzioni.
+    """
+    cp_path = Path(checkpoint_path)
+    if not use_lock:
+        return _run_with_checkpoint_locked(
+            text_or_items,
+            worker,
+            cp_path,
+            output_tokens=output_tokens,
+            model=model,
+            config=config,
+            meminfo_path=meminfo_path,
+            status_path=status_path,
+            psi_path=psi_path,
+            snapshot=snapshot,
+            chars_per_token=chars_per_token,
+            namespace=namespace,
+            plan_override=plan_override,
+            active_lock=None,
+        )
+
+    effective_lock_path = Path(lock_path) if lock_path is not None else Path(f"{cp_path}.lock")
+    with RemLock(
+        effective_lock_path,
+        timeout_seconds=lock_timeout_seconds,
+        poll_interval_seconds=lock_poll_interval_seconds,
+        owner=namespace,
+    ) as lock:
+        return _run_with_checkpoint_locked(
+            text_or_items,
+            worker,
+            cp_path,
+            output_tokens=output_tokens,
+            model=model,
+            config=config,
+            meminfo_path=meminfo_path,
+            status_path=status_path,
+            psi_path=psi_path,
+            snapshot=snapshot,
+            chars_per_token=chars_per_token,
+            namespace=namespace,
+            plan_override=plan_override,
+            active_lock=lock,
+        )

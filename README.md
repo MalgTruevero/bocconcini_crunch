@@ -269,3 +269,17 @@ Italian edition: [README.it.md](README.it.md).
 ## Contributors
 
 - **r4mp** — tester report on very different hardware (124 GB host, Qwen 35B via llama.cpp, verified cognitive window of at least 45,104 tokens), found two bogus cached calibration windows caused by transport errors and a silent fit-guard skip, and contributed the fix with fake-server tests (PR #3).
+
+## What changed in 5.0.4
+
+Born from real RAM pressure running a local chatbot on a phone: Android could kill the process during long documents, model-written parents rewrote and confused leaf findings, and a crash lost all completed work.
+
+- Internal RAM guard behind the same one door: ask() in, ChatReply out.
+- Deterministic Python parents when the deduplicated union fits; model only when compression is needed.
+- Shorter leaf output, per-leaf checkpoints, resume interrupted runs only.
+- Strong errors stop loudly with completed partial work saved.
+- Container IDs carry level/group/leaf range: cont_L2_000_0000-0003.
+- Stopword sets separated by purpose; fact frequency counts token boundaries, not substrings.
+- Module and package version aligned at 5.0.4.
+
+Phone tests: 31+12+25+17+15+18 checks, zero failed; ask() live on KoboldCpp. Long live needle verdict on final code and real-PC behaviour still need independent testing.
