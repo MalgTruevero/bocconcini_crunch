@@ -1,3 +1,37 @@
+## 5.0.5
+
+### Changed
+- Hardware limits are derived from measurements, not fixed ceilings:
+  ask-windows output (was capped at 128), extraction output (was 400),
+  reduction routing (was 12 pieces), docs/view budgets (were
+  2000/4000/1200) and Matrioska window size (was usable*2 chars with an
+  implicit chars-per-token) now follow the calibrated window, measured
+  chars-per-token, measured speed and real RAM. A small phone and a big
+  server behave differently with the same code. Remaining fixed numbers
+  are declared, named, configurable safety/quality policy.
+- Without a measured/declared profile, paths that need a budget declare
+  themselves infeasible instead of inventing one.
+
+### Fixed
+- Python splitter never cuts inside strings, docstrings or parentheses;
+  an indivisible unit stays whole, declared `oversize`.
+- RAM guard reads cgroup v2/v1 quota when present and budgets against
+  the granted quota; unreadable Android per-app limit is declared, not
+  invented. Learned leaf cost records the real RSS peak.
+- Defective token counters and impossible RAM-model values (NaN, inf,
+  negative, bool as measurement) are refused loudly.
+- Grounding accepts Markdown-wrapped correct values, still rejects
+  decoys/absent values.
+- API key over plain HTTP to non-loopback addresses is refused unless
+  `allow_insecure_http_api_key=True` is explicitly set.
+
+## 5.0.4
+
+- Internal RAM guard behind the one door (`ask()` in, `ChatReply` out),
+  deterministic Python parents, shorter leaves with per-leaf checkpoints
+  and resume, strong errors with partial work saved, container IDs with
+  level/group/leaf range, stopword sets separated by purpose.
+
 ## 5.0.3
 
 - Calibration honesty on transport errors: a server dying mid-ladder (OOM, connection lost, HTTP 5xx) is now inconclusive, retried once, and the best passing step is stored flagged degraded with a warning on read, instead of silently becoming a false cognitive verdict. Optional probe_all_steps. Fit-guard now logs instead of swallowing the ceiling step. Fake-server tests added. Thanks to r4mp for the tester report, the defect analysis and the fix (PR #3).

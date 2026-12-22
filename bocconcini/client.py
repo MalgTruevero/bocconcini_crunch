@@ -17,8 +17,13 @@ Main features
 
 Chunking guarantees
   * every non-whitespace character is covered by at least one chunk (whitespace-only chunks are dropped);
-  * chunks never exceed ``max_chars``; the token limit uses an estimate (or your local counter);
-  * Python is cut at logical-line ends (never inside strings/docstrings/brackets);
+  * chunks never exceed ``max_chars``/``max_tokens`` EXCEPT for an indivisible Python logical unit
+    (string/docstring/brackets, or the whole remainder when tokenize fails): the overshoot is the
+    minimum needed (first useful logical-line end, else end of text) and is declared on the chunk
+    (``oversize=True``, ``oversize_reason`` with the actual chars/max and tokens/max numbers);
+  * the token limit uses an estimate (or your local counter);
+  * Python is cut at logical-line ends (never inside strings/docstrings/brackets); Python overlap
+    starts only at a logical-line end (never inside a unit);
   * JSON is cut outside strings; prose at paragraph > line > sentence > whitespace.
 
 Android/Termux: call from a worker thread, never from the UI thread.
@@ -186,19 +191,57 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "5.0.4"
+__version__ = "5.0.5"
 __all__ = [
     "Chunk", "ChatReply", "ModelError", "TokenCounter", "TokenCounterLike",
-    "estimate_tokens", "detect_kind", "iter_chunks", "split_text", "split_thinking", "strip_thinking",
+    "estimate_tokens", "estimate_tokens_dettagliato", "detect_kind", "detect_kind_dettagliato", "iter_chunks", "split_text", "split_thinking", "strip_thinking",
     "LlamaServerTokenizer", "SystemTemperature", "BatteryTemperature",
-    "check_server_status", "get_model_info", "get_n_ctx", "plan_budget",
+    "check_server_status", "get_model_info", "get_n_ctx", "plan_budget", "finestra_utilizzabile",
     "calcola_spazio_rimasto", "calcola_timeout_adattivo",
     "split_text_adaptive", "iter_chunks_adaptive", "invia_adattivo",
     "extract_local", "parse_tool_calls_from_text",
     "LlamaCppClient", "OpenAICompatClient", "ask",
     "lavoro_atomico", "libreria_occupata", "busy_state", "subscribe_busy",
     "recupera_continuazione_dopo_crash",
-    "DEFAULT_BASE_URL", "FALLBACK_N_CTX",
+    "DEFAULT_BASE_URL", "FALLBACK_N_CTX", "CTX_MARGIN",
+    "PARALLEL_CACHE_TTL_S", "PARALLEL_FALLBACK_TTL_S",
+    "SCALA_TERMICA", "TEMPERATURA_TTL_S", "TEMPERATURA_DEFAULT_C",
+    "TEMPERATURA_TIMEOUT_S", "TEMPERATURA_STUCK_S",
+    "HTTP_JSON_TIMEOUT_S", "CHECK_SERVER_TIMEOUT_S", "MODEL_INFO_TIMEOUT_S",
+    "PROBE_DEADLINE_MIN_S", "PROBE_GET_MIN_S",
+    "MODEL_CACHE_TTL_S", "MODEL_CACHE_RETRY_S",
+    "FIND_N_CTX_MAX_DEPTH", "FIND_N_CTX_MAX_ITEMS",
+    "TOKENIZER_TIMEOUT_S", "TOKENIZER_RETRY_AFTER_S", "TOKENIZER_CACHE_SIZE",
+    "PROFILO_TTL_S", "PROFILO_SALVATAGGIO_MIN_S", "PROFILO_PESO_NUOVO",
+    "PROFILO_SOGLIE_SOSPETTO", "profile_get_dettagliato",
+    "OVERHEAD_MESSAGGIO_FALLBACK", "TRONCAMENTO_VICINANZA",
+    "TRONCAMENTO_SOGLIA_ESATTA", "TRONCAMENTO_SOGLIA_STIMATA",
+    "TRONCAMENTO_SLACK_MIN", "TRONCAMENTO_SLACK_MAX", "TRONCAMENTO_SLACK_DIVISORE",
+    "SCALA_COGNITIVA_PASSI", "SCALA_COGNITIVA_CEILING_MIN", "SCALA_COGNITIVA_CEILING_FRAZIONE",
+    "PROBE_COGNITIVA_GENERAZIONE", "PROBE_COGNITIVA_CIFRE_NEEDLE",
+    "PROBE_TRASPORTO_TENTATIVI", "PROBE_TRASPORTO_BACKOFF_S",
+    "TIMING_HI_MIN", "TIMING_HI_DIVISORE", "TIMING_LO_MIN", "TIMING_LO_DIVISORE", "TIMING_MAX_TOKENS",
+    "VELOCITA_EVENTI_MIN", "VELOCITA_DURATA_MIN_S", "PREFILL_PROMPT_MIN", "PREFILL_MS_MIN",
+    "PREFILL_TTFT_MIN_S", "PREFILL_OBS_MIN", "PREFILL_OBS_MAX_MIN", "PREFILL_OBS_MAX_FATTORE_GEN",
+    "GEN_FALLBACK_TPS", "SPEEDLEARNER_PRIOR_PREFILL", "SPEEDLEARNER_PRIOR_GEN", "SPEEDLEARNER_ALPHA",
+    "SPEEDLEARNER_ERRORE_INIZIALE", "SPEEDLEARNER_MARGINE_BASE", "SPEEDLEARNER_MARGINE_ERR_MAX",
+    "SPEEDLEARNER_MARGINE_S", "SPEEDLEARNER_TPS_MIN", "TIMEOUT_TARTARUGA_S", "TIMEOUT_PREFILL_DIVISORE",
+    "TIMEOUT_PREFILL_FATTORE_GEN", "TIMEOUT_PREFILL_MIN", "TIMEOUT_CALORE_SOGLIE", "TIMEOUT_BASE_S",
+    "TIMEOUT_FATTORE", "WATCHDOG_INTERVALLO_S", "WATCHDOG_IDLE_S", "WATCHDOG_MAX_FAILURES",
+    "WATCHDOG_IDLE_MAX_S", "WATCHDOG_IDLE_FATTORE",
+    "USAGE_CLOSE_TIMEOUT_S", "PROBE_CONNECT_TIMEOUT_S", "ERRORE_SERVER_CHARS", "ERRORE_HTTP_CHARS",
+    "ERRORE_PROTOCOLLO_CHARS", "ERRORE_PROBE_CHARS", "RAW_START_CHARS", "HTTP_ERROR_BODY_CHARS",
+    "TEMPERATURA_CHAT", "TEMPERATURA_NAVIGA", "TEMPERATURA_STEPWISE", "TEMPERATURA_ESTRAZIONE",
+    "ACT_RETRIES_DEFAULT",
+    "CONTINUAZIONE_PROMPT_CHEAP", "CONTINUAZIONE_PREFILL_CHEAP_S",
+    "CONTINUAZIONE_PREFISSO_CHAR", "CONTINUAZIONE_ACC_MIN_CHAR",
+    "CONTINUAZIONE_STALL_CHAR", "CONTINUAZIONE_STALL_VOLTE",
+    "RIDUZIONE_MAX_PEZZI", "RIDUZIONE_BUDGET_TEMPO_S", "RIDUZIONE_PER_MIN_TOKEN", "RIDUZIONE_MAX_GIRI",
+    "RIDUZIONE_PEZZO_DIVISORE", "RIDUZIONE_MIN_CHAR", "RIDUZIONE_MIN_FRAZIONE",
+    "ESTRAZIONE_DOMANDA_MAX_CHAR", "ESTRAZIONE_OUTPUT_MAX_TOKEN", "ESTRAZIONE_OUTPUT_MARGINE_TOKEN",
+    "RIDUZIONE_TESTO_SOGLIA_CHAR", "RIDUZIONE_CODA_CHAR",
+    "FOGLIA_MIN_DIVISORE", "FOGLIA_OVERLAP_DIVISORE", "SPILL_DIGEST_BYTE",
+    "calcola_timeout_adattivo_dettagliato",
 ]
 
 log = logging.getLogger("bocconcini")
@@ -211,15 +254,160 @@ def _env_int(name: str) -> int:
         return 0
 
 
+def _num_finito(v: Any) -> bool:
+    """Numero reale finito; bool/NaN/inf rifiutati (True non e' una misura)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and float("-inf") < v < float("inf")
+
+
 DEFAULT_BASE_URL = os.environ.get("BOCCONCINI_BASE_URL", "http://127.0.0.1:8082")
-FALLBACK_N_CTX = 4096
-CTX_MARGIN = 0.92              # fraction of n_ctx we are willing to fill
-MIN_OUT_TOKENS = 64            # below this free space a prompt "does not fit"
-ABS_MAX_TURN_TOKENS = 8192     # kept for compatibility; plan_budget() no longer caps to it (5.0.2)
+FALLBACK_N_CTX = 4096          # deprecato, politica storica: NON usato. n_ctx sconosciuto resta None (punto07f); esportato solo per compatibilita' esterna
+CTX_MARGIN = 0.92              # POLITICA dichiarata (non misura): default di ctx_margin=/frazione_politica, riserva 8% di n_ctx
+MIN_OUT_TOKENS = 64            # default dichiarato di min_out_tokens= in plan_budget: sotto questa soglia un prompt "non entra"
+ABS_MAX_TURN_TOKENS = 8192     # deprecato, politica storica: NON usato (plan_budget non lo usa dal 5.0.2); esportato solo per compatibilita' esterna (punto07f)
+# POLITICA dichiarata dell'host (protezione memoria/tempo), NON una misura.
+# Default invariati; None = nessun cap, scelta esplicita del chiamante (punto07h).
 DEFAULT_MAX_TOTAL_TOKENS = 32768
 DEFAULT_MAX_TURNS = 8
 MAX_OUTPUT_CHARS = 400_000
 MAX_REASONING_CHARS = 100_000
+# POLITICA dichiarata dell'host (non misura): TTL della cache di parallelismo (punto07i).
+PARALLEL_CACHE_TTL_S = 3600.0      # una misura /slots vale 1h, poi si riprova
+PARALLEL_FALLBACK_TTL_S = 60.0     # un fallback 1 si riprova dopo 60s, non resta per sempre
+PARALLEL_PROBE_TIMEOUT_S = 2.0     # timeout della probe /slots (valore storico invariato)
+# POLITICA dichiarata (non misura): soglie di classificazione/termini/stitch (punto07j).
+# Valori storici invariati come default, configurabili con parametri espliciti.
+DETECT_KIND_CAMPIONE_CHARS = 4000      # campione head per le euristiche di kind
+DETECT_KIND_PARSE_MAX_CHARS = 200_000  # parse JSON completo solo entro questa taglia
+DETECT_KIND_MIN_CHIAVI = 3             # chiavi minime per jsonish / slice JSON
+DETECT_KIND_MIN_RIGHE_PYTHON = 2       # righe def/class/import minime per python
+DETECT_KIND_JSONL_RIGHE = 6            # righe del campione da parsare per jsonl
+WORDS_MIN_CHARS = 4                    # lunghezza minima termini (RAM=3 char: per tenerli serve min_chars<=3)
+STITCH_MIN_OVERLAP_CHARS = 8           # overlap minimo per dedup (anti-falso-positivo)
+# POLITICA dichiarata dell'host (non misura): termica/timeout/cache (punto07k).
+# Valori storici invariati come default; le firme usano queste costanti.
+SCALA_TERMICA = ((47.0, 0.40), (45.0, 0.55), (42.0, 0.70), (40.0, 0.85))  # (soglia_c, fattore), soglie strettamente decrescenti
+TEMPERATURA_TTL_S = 15.0         # una lettura del sensore vale 15s, poi si rilegge in background
+TEMPERATURA_DEFAULT_C = 30.0     # default dichiarato, NON una misura: stato() lo distingue
+TEMPERATURA_TIMEOUT_S = 2.0      # timeout del reader del sensore
+TEMPERATURA_STUCK_S = 30.0       # oltre questa eta' una lettura in corso e' considerata bloccata
+HTTP_JSON_TIMEOUT_S = 2.0        # timeout default delle GET/POST JSON di servizio
+CHECK_SERVER_TIMEOUT_S = 3.0     # timeout di check_server_status
+MODEL_INFO_TIMEOUT_S = 2.0       # timeout della probe modello/n_ctx
+PROBE_DEADLINE_MIN_S = 0.5       # pavimento della deadline complessiva di _probe_server
+PROBE_GET_MIN_S = 0.2            # pavimento del timeout della singola GET in _probe_server
+MODEL_CACHE_TTL_S = 60.0         # una rilevazione modello vale 60s (ex _MODEL_TTL, rinominata: zero usi esterni)
+MODEL_CACHE_RETRY_S = 5.0        # un server irraggiungibile si riprova dopo 5s (ex _MODEL_RETRY)
+FIND_N_CTX_MAX_DEPTH = 4         # profondita' massima di ricerca di n_ctx: oltre, "non cercato" (non "assente")
+FIND_N_CTX_MAX_ITEMS = 4         # elementi di lista esaminati per livello: oltre, "non cercato"
+TOKENIZER_TIMEOUT_S = 1.5        # timeout della chiamata /tokenize
+TOKENIZER_RETRY_AFTER_S = 30.0   # dopo un fallimento totale il tokenizer riprova solo dopo 30s
+TOKENIZER_CACHE_SIZE = 256       # conteggi esatti memorizzati (LRU)
+# POLITICA dichiarata dell'host (non misura): profilo hardware TTL/EWMA/soglie (punto07l).
+# Valori storici invariati come default; configurabili con parametri espliciti.
+PROFILO_TTL_S = 24 * 3600.0      # una entry di profilo vale 24h, poi e' scaduta (non assente)
+PROFILO_SALVATAGGIO_MIN_S = 60.0 # salvataggio su disco al massimo ogni 60s (force=True bypassa)
+PROFILO_PESO_NUOVO = 0.3         # fusione EWMA: (1-peso)*vecchio + peso*nuovo (default 0.7/0.3)
+# Soglie di sospetto (punto07b/07l): oltre, il valore grezzo e' tenuto e
+# registrato in "sospetti", mai tagliato. "floor" non ha soglia: mai sospetto.
+PROFILO_SOGLIE_SOSPETTO = {"tps": 5000.0, "prefill_tps": 5000.0, "msg_overhead": 64.0, "cpt": 8.0}
+# POLITICA dichiarata (non misura): overhead fallback e troncamento (punto07m).
+# Valori storici invariati come default; configurabili con kwargs espliciti del
+# costruttore (slack: sola politica interna, evidenza esposta in meta).
+OVERHEAD_MESSAGGIO_FALLBACK = 8.0   # token/msg quando il profilo non ha una misura valida
+TRONCAMENTO_VICINANZA = 0.9         # un taglio e' giudicabile solo entro questa frazione della finestra utilizzabile
+TRONCAMENTO_SOGLIA_ESATTA = 0.90    # real/ptoks minimo con conteggio esatto
+TRONCAMENTO_SOGLIA_STIMATA = 0.55   # real/ptoks minimo con conteggio stimato
+TRONCAMENTO_SLACK_MIN = 16          # pavimento dello slack (token) tollerato sotto ptoks
+TRONCAMENTO_SLACK_MAX = 64          # tetto dello slack (token)
+TRONCAMENTO_SLACK_DIVISORE = 10     # slack = ptoks // divisore, clampato [min, max]
+# POLITICA di misura dichiarata (non misura del modello): scala/probe di
+# calibrazione (punto07n). Valori storici invariati come default; configurabili
+# con kwargs espliciti del costruttore. La risoluzione della scala e'
+# l'intervallo pass/fail registrato, non l'ultimo passo salvato.
+SCALA_COGNITIVA_PASSI = (512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192)
+SCALA_COGNITIVA_CEILING_MIN = 256        # il ceiling si aggiunge solo se superiore a questa taglia
+SCALA_COGNITIVA_CEILING_FRAZIONE = 0.85  # ... e se l'ultimo passo resta sotto ceiling * frazione
+PROBE_COGNITIVA_GENERAZIONE = 96         # token che la sonda cognitiva genera (e riserva nel ceiling)
+PROBE_COGNITIVA_CIFRE_NEEDLE = 4         # cifre del needle casuale: range derivato, zero-padded
+PROBE_TRASPORTO_TENTATIVI = 2            # tentativi per passo dopo errore trasporto (1 retry)
+PROBE_TRASPORTO_BACKOFF_S = 2.0          # attesa prima del retry trasporto
+TIMING_HI_MIN = 64                       # pavimento della taglia alta della sonda timing
+TIMING_HI_DIVISORE = 8                   # hi = base // divisore, clampato [TIMING_HI_MIN, usable-1]
+TIMING_LO_MIN = 16                       # pavimento della taglia bassa della sonda timing
+TIMING_LO_DIVISORE = 3                   # lo = hi // divisore, clampato a TIMING_LO_MIN
+TIMING_MAX_TOKENS = 1                    # max_tokens della sonda timing: il decode resta fuori dalla misura
+# POLITICA dichiarata dell'host (non misura): velocita'/timeout/watchdog (punto07o).
+# Valori storici invariati. Prior, fallback e soglie sono politica dichiarata,
+# NON una misura del modello; un campione scartato e' dichiarato (motivo), mai
+# confuso con "assente", e il valore grezzo accettato e' tenuto senza clamp.
+VELOCITA_EVENTI_MIN = 6                  # eventi minimi per stimare tps dal flusso
+VELOCITA_DURATA_MIN_S = 0.2              # durata minima (last-first) per la stima da eventi
+PREFILL_PROMPT_MIN = 64                  # prompt_n minimo per fidarsi del prefill (server o TTFT)
+PREFILL_MS_MIN = 200                     # prompt_ms minimo per il prefill dichiarato dal server
+PREFILL_TTFT_MIN_S = 0.5                 # TTFT minimo per derivare il prefill (cache hit ~ 0)
+PREFILL_OBS_MIN = 0.05                   # pavimento del prefill osservato da TTFT
+PREFILL_OBS_MAX_MIN = 30.0               # tetto minimo del prefill osservato (politica, non misura)
+PREFILL_OBS_MAX_FATTORE_GEN = 25.0       # il prefill non puo' essere 25x piu' veloce della generazione
+GEN_FALLBACK_TPS = 2.0                   # tps di fallback dichiarato quando non c'e' misura
+SPEEDLEARNER_PRIOR_PREFILL = 6.0         # prior dichiarato, non misura
+SPEEDLEARNER_PRIOR_GEN = 2.0             # prior dichiarato, non misura
+SPEEDLEARNER_ALPHA = 0.35                # peso EWMA del campione nuovo
+SPEEDLEARNER_ERRORE_INIZIALE = 0.5       # errore iniziale dichiarato (contributo al margine), non misura
+SPEEDLEARNER_MARGINE_BASE = 1.5          # margine base sul tempo atteso
+SPEEDLEARNER_MARGINE_ERR_MAX = 1.5       # tetto del contributo dell'errore al margine
+SPEEDLEARNER_MARGINE_S = 30.0            # addendo fisso del margine
+SPEEDLEARNER_TPS_MIN = 0.01              # pavimento storico di predict (mai divisione per zero)
+TIMEOUT_TARTARUGA_S = 86400.0            # modalita' tartaruga / NO_TIMEOUT: deadline di fatto assente
+TIMEOUT_PREFILL_DIVISORE = 3.0           # prefill misurato diviso 3 (prudenza politica)
+TIMEOUT_PREFILL_FATTORE_GEN = 5.0        # senza misura: prefill derivato = gen * 5
+TIMEOUT_PREFILL_MIN = 10.0               # pavimento del prefill derivato
+TIMEOUT_CALORE_SOGLIE = ((42.0, 1.5), (45.0, 2.0))  # (soglia_c, fattore), soglia alta vince
+TIMEOUT_BASE_S = 30.0                    # addendo fisso del timeout
+TIMEOUT_FATTORE = 3.0                    # timeout = base + fattore * calore * atteso
+WATCHDOG_INTERVALLO_S = 15.0             # periodo del guardiano
+WATCHDOG_IDLE_S = 60.0                   # silenzio prima di sondare il server
+WATCHDOG_MAX_FAILURES = 3                # probe fallite consecutive prima di abortire
+WATCHDOG_IDLE_MAX_S = 900.0              # tetto della pazienza derivata dal prefill
+WATCHDOG_IDLE_FATTORE = 1.5              # pazienza = fattore * ptoks / prefill_misurato
+# Display/protocollo (punto07o 3.16): valori storici invariati, solo nominati.
+USAGE_CLOSE_TIMEOUT_S = 5.0              # attesa del chunk usage dopo finish, poi si chiude
+PROBE_CONNECT_TIMEOUT_S = 3.0            # timeout della connect TCP del watchdog
+ERRORE_SERVER_CHARS = 300                # troncamento del corpo errore server nei messaggi
+ERRORE_HTTP_CHARS = 300                  # troncamento del body HTTP nell'errore dichiarato
+ERRORE_PROTOCOLLO_CHARS = 200            # troncamento della risposta non riconosciuta
+ERRORE_PROBE_CHARS = 200                 # troncamento dell'errore nella probe /slots
+RAW_START_CHARS = 200                    # anteprima raw_start nel meta della risposta
+HTTP_ERROR_BODY_CHARS = 2000             # byte di body letti per classificare un errore HTTP
+# POLITICA di qualita' dichiarata (non misura), punto07p: temperature, retry,
+# continuazione, riduzione, estrazione, foglie e spill. Valori storici invariati
+# come default; le firme usano queste costanti. Un taglio dichiarato (caratteri
+# contati in meta/attributo) non e' un taglio silenzioso.
+TEMPERATURA_CHAT = 0.7                   # default chat/chat_full/ask/_Call: qualita' dichiarata, non misura
+TEMPERATURA_NAVIGA = 0.2                 # default naviga(): qualita' dichiarata, non misura
+TEMPERATURA_STEPWISE = 0.0               # default ask_stepwise(): qualita' dichiarata, non misura
+TEMPERATURA_ESTRAZIONE = 0.0             # probe cognitive/timing ed estrazione: qualita' dichiarata, non misura
+ACT_RETRIES_DEFAULT = 1                  # nudge "agisci" di default in chat_full
+CONTINUAZIONE_PROMPT_CHEAP = 1500        # prompt <= questa taglia: il full e' cheap (token)
+CONTINUAZIONE_PREFILL_CHEAP_S = 15.0     # prefill stimato <= 15s: il full e' cheap
+CONTINUAZIONE_PREFISSO_CHAR = 60         # prefisso confrontato per riconoscere un restart
+CONTINUAZIONE_ACC_MIN_CHAR = 120         # accumulato minimo per giudicare un restart
+CONTINUAZIONE_STALL_CHAR = 8             # pezzo strip() < 8 char: turno stallato
+CONTINUAZIONE_STALL_VOLTE = 2            # stall consecutivi prima dello stop dichiarato
+RIDUZIONE_MAX_PEZZI = None               # compatibilita': nessun cap universale; il tetto e' il budget tempo (o un max_pezzi esplicito)
+RIDUZIONE_BUDGET_TEMPO_S = 600.0         # politica tempo dichiarata (non misura): budget default della riduzione LLM
+RIDUZIONE_PER_MIN_TOKEN = 15             # qualita' dichiarata configurabile (non ferro/misura): sotto, l'LLM non conviene
+RIDUZIONE_MAX_GIRI = 3                   # giri massimi di riduzione LLM/locale
+RIDUZIONE_PEZZO_DIVISORE = 2             # pezzo = target // divisore (almeno due pezzi)
+RIDUZIONE_MIN_CHAR = 10                  # pavimento min_chars dei pezzi di riduzione
+RIDUZIONE_MIN_FRAZIONE = 0.2             # min_chars = max(pavimento, frazione * char pezzo)
+ESTRAZIONE_DOMANDA_MAX_CHAR = 500        # taglio domanda in _llm_extract: scartati contati e dichiarati
+ESTRAZIONE_OUTPUT_MAX_TOKEN = None       # nome di compatibilita': nessun cap universale; il limite e' solo lo spazio reale (plan_budget in _llm_extract)
+ESTRAZIONE_OUTPUT_MARGINE_TOKEN = 40     # margine default (politica dichiarata, non misura): output richiesto = per + margine
+RIDUZIONE_TESTO_SOGLIA_CHAR = 2000       # senza domanda: testo oltre soglia -> testa+coda
+RIDUZIONE_CODA_CHAR = 600                # coda conservata nella riduzione senza domanda
+FOGLIA_MIN_DIVISORE = 8                  # min_chars foglie = max(1, leaf_max_chars // divisore)
+FOGLIA_OVERLAP_DIVISORE = 10             # overlap foglie = max(1, leaf_max_chars // divisore)
+SPILL_DIGEST_BYTE = 4                    # byte del digest nel nome del file di spill
 _STREAM_TYPES = ("text/event-stream", "application/x-ndjson", "application/jsonl", "application/json-seq")
 _ACTION_PREFIX = "(Azione):"
 _OPTIONAL_FIELDS = ("stream_options", "tool_choice", "chat_template_kwargs", "think", "cache_prompt")
@@ -271,10 +459,41 @@ def _is_local(url: str) -> bool:
     return ip.is_loopback or ip.is_private or ip.is_link_local
 
 
+def _is_loopback(url: str) -> bool:
+    # BUG6: solo loopback vero (localhost/*.localhost o IP is_loopback,
+    # inclusi ::ffff:127.x). Privati/link-local/0.0.0.0/:: = False.
+    # Nessuna risoluzione DNS. _is_local resta per il no-proxy LAN.
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
+def _guard_http_api_key(url: str, api_key: str, allow_insecure: bool) -> None:
+    # BUG6: IP privato != trasporto sicuro (chiave in chiaro su Wi-Fi
+    # condivisa). L'opt-in e' un'autorizzazione esplicita al trasporto non
+    # cifrato; la chiave non compare mai nel messaggio di errore.
+    p = urllib.parse.urlparse(url)
+    if p.scheme != "http" or _is_loopback(url):
+        return
+    if not api_key and p.username is None and p.password is None:
+        return
+    if allow_insecure is True:
+        return
+    raise ValueError("refusing to send credentials over plain http to a non-loopback host: "
+                     "use https:// or explicitly opt in with allow_insecure_http_api_key=True")
+
+
 _NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _http_json(url: str, payload: Optional[dict] = None, timeout: float = 2.0,
+def _http_json(url: str, payload: Optional[dict] = None, timeout: float = HTTP_JSON_TIMEOUT_S,
                headers: Optional[dict] = None) -> Any:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     hdrs = {"Accept": "application/json"}
@@ -287,8 +506,11 @@ def _http_json(url: str, payload: Optional[dict] = None, timeout: float = 2.0,
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
-def check_server_status(base_url: str, timeout: float = 3.0) -> str:
-    """'vivo' (any HTTP answer), 'down' (connection refused) or 'irraggiungibile'."""
+def check_server_status(base_url: str, timeout: float = CHECK_SERVER_TIMEOUT_S) -> str:
+    """'vivo' (any HTTP answer), 'down' (connection refused) or 'irraggiungibile'.
+
+    ``timeout`` default CHECK_SERVER_TIMEOUT_S: politica dichiarata dell'host,
+    non una misura (punto07k)."""
     url = _root_url(base_url) + "/v1/models"
     try:
         _http_json(url, timeout=timeout)
@@ -321,23 +543,54 @@ def _cpt(kind: str) -> float:
     return 2.5 if kind in ("json", "jsonish") else 2.8 if kind == "python" else 3.2
 
 
-def estimate_tokens(text: Any, kind: str = "text", cpt_override: Optional[float] = None) -> int:
-    """Pessimistic: ASCII at ``_cpt`` chars/token, every other character as one token (CJK, emoji)."""
+def estimate_tokens_dettagliato(text: Any, kind: str = "text",
+                                 cpt_override: Optional[float] = None) -> Dict[str, Any]:
+    """Token estimate with provenance (punto07b, voce 1.7).
+
+    A measured ``cpt_override`` is used as measured: never cut by the fixed
+    per-kind value. Without a measurement the fixed per-kind cpt is a
+    declared pessimistic fallback, not a measurement. A cpt outside 1..8 is
+    flagged ``sospetto`` (declared suspicion threshold) but kept.
+    """
     s = _as_text(text)
+    if cpt_override and float(cpt_override) > 0:
+        cpt, sorgente = float(cpt_override), "misurato"
+    else:
+        cpt, sorgente = _cpt(kind), "fallback_dichiarato"
     if not s:
-        return 0
+        return {"token": 0, "cpt": cpt, "cpt_sorgente": sorgente,
+                "sospetto": not (1.0 <= cpt <= 8.0)}
     ascii_chars = len(s.encode("ascii", "ignore"))
-    return int(ascii_chars / min(cpt_override or _cpt(kind), _cpt(kind)) + (len(s) - ascii_chars)) + 1
+    token = int(ascii_chars / cpt + (len(s) - ascii_chars)) + 1
+    return {"token": token, "cpt": cpt, "cpt_sorgente": sorgente,
+            "sospetto": not (1.0 <= cpt <= 8.0)}
+
+
+def estimate_tokens(text: Any, kind: str = "text", cpt_override: Optional[float] = None) -> int:
+    """Pessimistic without a measured cpt; a measured cpt is never capped."""
+    return int(estimate_tokens_dettagliato(text, kind, cpt_override)["token"])
 
 
 def _count(text: str, kind: str, counter: Optional[Any]) -> int:
-    """Count used while chunking. Remote counters are skipped: no HTTP in a hot loop."""
+    """Count used while chunking. Remote counters and None use the existing
+    declared estimate (no HTTP in a hot loop). A local counter that raises or
+    returns an invalid value (not int, negative, or zero on non-empty text;
+    zero is legitimate only on empty text) raises a declared ValueError:
+    never a silent clamp, coercion or fallback estimate."""
     if counter is None or getattr(counter, "_is_remote", False):
         return estimate_tokens(text, kind)
     try:
-        return max(0, int(counter(text)))
-    except Exception:
-        return estimate_tokens(text, kind)
+        v = counter(text)
+    except Exception as exc:
+        raise ValueError(
+            "token counter difettoso: ha sollevato %s: %s" % (type(exc).__name__, exc)
+        ) from exc
+    if type(v) is int and v >= 0 and (v > 0 or not text):
+        return v
+    raise ValueError(
+        "token counter difettoso: risultato %r (tipo %s) non valido per testo di %d caratteri"
+        % (v, type(v).__name__, len(text))
+    )
 
 
 _TAGS = r"(?:think|thinking|thought|reasoning|redacted_thinking)"
@@ -394,14 +647,26 @@ _DQ_KEY = re.compile(r'"[^"\n]{1,60}"\s*:')
 _SQ_KEY = re.compile(r"'[^'\n]{1,60}'\s*:")
 
 
-def _looks_like_jsonl(text: str) -> bool:
-    head = text[:4000]
+def _looks_like_jsonl(text: str, campione_chars: Optional[int] = None,
+                      righe: Optional[int] = None) -> bool:
+    """Euristica JSONL sul campione head. ``campione_chars``/``righe`` sono
+    politica dichiarata (default DETECT_KIND_CAMPIONE_CHARS/DETECT_KIND_JSONL_RIGHE),
+    non misura; comportamento default identico allo storico. Interi > 0,
+    bool rifiutato (ValueError)."""
+    if campione_chars is None:
+        campione_chars = DETECT_KIND_CAMPIONE_CHARS
+    if righe is None:
+        righe = DETECT_KIND_JSONL_RIGHE
+    for _nome, _val in (("campione_chars", campione_chars), ("righe", righe)):
+        if isinstance(_val, bool) or not isinstance(_val, int) or _val <= 0:
+            raise ValueError("%s deve essere un intero > 0 (bool non ammesso): %r" % (_nome, _val))
+    head = text[:campione_chars]
     lines = [ln for ln in head.split("\n") if ln.strip()]
-    if len(text) > 4000:
+    if len(text) > campione_chars:
         lines = lines[:-1]                      # the last line may be cut by the window
     if len(lines) < 2 or lines[0].lstrip()[:1] not in ("{", "["):
         return False
-    for ln in lines[:6]:
+    for ln in lines[:righe]:
         try:
             json.loads(ln)
         except ValueError:
@@ -409,37 +674,97 @@ def _looks_like_jsonl(text: str) -> bool:
     return True
 
 
-def detect_kind(text: str, name: str = "") -> str:
-    """"python", "json", "jsonish" (single-quoted dict/list repr) or "text"."""
+def detect_kind_dettagliato(text: str, name: str = "", campione_chars: Optional[int] = None,
+                            parse_max_chars: Optional[int] = None) -> Dict[str, Any]:
+    """Classificazione del kind con evidenza dichiarata (punto07j, voce 1.8).
+
+    Ritorna un dict con: ``kind``, ``sorgente`` in {"estensione", "parse_json",
+    "jsonl", "euristica", "fallback_testo"}, ``campione_chars`` (char davvero
+    esaminati: 0 nel ramo estensione, che non legge il testo), ``testo_chars``,
+    ``campione_troncato``, ``parse_tentato``, ``parse_riuscito`` (None se mai
+    tentato), ``conteggi`` {chiavi_doppie, chiavi_singole, righe_python} con
+    None per le voci non contate (mai inventate), ``soglie`` usate.
+
+    NIENTE probabilita'/confidenza numerica inventata: l'evidenza sono i
+    conteggi e la sorgente. Le soglie sono POLITICA dichiarata (costanti
+    DETECT_KIND_*), non misura; ``campione_chars``/``parse_max_chars``
+    configurabili, interi > 0, bool rifiutato (ValueError). Esiti di default
+    IDENTICI al detect_kind storico su ogni ramo.
+    """
+    if campione_chars is None:
+        campione_chars = DETECT_KIND_CAMPIONE_CHARS
+    if parse_max_chars is None:
+        parse_max_chars = DETECT_KIND_PARSE_MAX_CHARS
+    for _nome, _val in (("campione_chars", campione_chars), ("parse_max_chars", parse_max_chars)):
+        if isinstance(_val, bool) or not isinstance(_val, int) or _val <= 0:
+            raise ValueError("%s deve essere un intero > 0 (bool non ammesso): %r" % (_nome, _val))
+    testo_chars = len(text)
+    soglie = {"min_chiavi": DETECT_KIND_MIN_CHIAVI,
+              "min_righe_python": DETECT_KIND_MIN_RIGHE_PYTHON,
+              "parse_max_chars": parse_max_chars}
+    head: Optional[str] = None
+    parse_tentato, parse_riuscito = False, None
+    n_sq = n_dq = n_py = None
+
+    def esito(kind: str, sorgente: str) -> Dict[str, Any]:
+        esaminati = len(head) if head is not None else 0
+        return {"kind": kind, "sorgente": sorgente,
+                "campione_chars": esaminati, "testo_chars": testo_chars,
+                "campione_troncato": head is not None and testo_chars > esaminati,
+                "parse_tentato": parse_tentato, "parse_riuscito": parse_riuscito,
+                "conteggi": {"chiavi_doppie": n_dq, "chiavi_singole": n_sq,
+                             "righe_python": n_py},
+                "soglie": dict(soglie)}
+
     low = (name or "").lower()
     if low.endswith((".py", ".pyi", ".pyw")):
-        return "python"
+        return esito("python", "estensione")
     if low.endswith((".json", ".jsonl", ".ndjson")):
-        return "json"
-    head = text[:4000]
+        return esito("json", "estensione")
+    head = text[:campione_chars]
     first = head.lstrip()[:1]
     if first in ("{", "["):
-        if len(text) <= 200_000:
+        if testo_chars <= parse_max_chars:
+            parse_tentato = True
             try:
                 json.loads(text)
-                return "json"
+                parse_riuscito = True
             except ValueError:
-                pass
-            if _looks_like_jsonl(text):
-                return "json"
+                parse_riuscito = False
+            if parse_riuscito:
+                return esito("json", "parse_json")
+            if _looks_like_jsonl(text, campione_chars=campione_chars):
+                return esito("json", "jsonl")
         n_sq, n_dq = len(_SQ_KEY.findall(head)), len(_DQ_KEY.findall(head))
-        if n_sq >= 3 and n_sq > n_dq:
-            return "jsonish"
-        if len(text) > 200_000 and head.count('"') >= 2 and (":" in head or "," in head) \
-                and not re.search(_PY_LINE, head, re.M):
-            return "json"
+        if n_sq >= DETECT_KIND_MIN_CHIAVI and n_sq > n_dq:
+            return esito("jsonish", "euristica")
+        if testo_chars > parse_max_chars and head.count('"') >= 2 and (":" in head or "," in head):
+            n_py = len(re.findall(_PY_LINE, head, re.M))
+            if n_py == 0:
+                return esito("json", "euristica")
     # a slice of a bigger JSON document (e.g. a chunk being chunked again)
-    if first in ('{', '[', '"', ',', '}', ']') and len(_DQ_KEY.findall(head)) >= 3 \
-            and not re.search(_PY_LINE, head, re.M):
-        return "json"
-    if len(re.findall(_PY_LINE, head, re.M)) >= 2:
-        return "python"
-    return "text"
+    if first in ('{', '[', '"', ',', '}', ']'):
+        if n_dq is None:
+            n_dq = len(_DQ_KEY.findall(head))
+        if n_dq >= DETECT_KIND_MIN_CHIAVI:
+            if n_py is None:
+                n_py = len(re.findall(_PY_LINE, head, re.M))
+            if n_py == 0:
+                return esito("json", "euristica")
+    if n_py is None:
+        n_py = len(re.findall(_PY_LINE, head, re.M))
+    if n_py >= DETECT_KIND_MIN_RIGHE_PYTHON:
+        return esito("python", "euristica")
+    return esito("text", "fallback_testo")
+
+
+def detect_kind(text: str, name: str = "") -> str:
+    """"python", "json", "jsonish" (single-quoted dict/list repr) or "text".
+
+    Compat: ritorna detect_kind_dettagliato(...)["kind"], esiti di default
+    identici allo storico. Per l'evidenza (conteggi, sorgente, campione
+    troncato) usare detect_kind_dettagliato."""
+    return detect_kind_dettagliato(text, name)["kind"]
 
 
 def _python_boundaries(text: str) -> Optional[List[Tuple[int, int]]]:
@@ -612,7 +937,7 @@ def _read_temp_file(path: str) -> Optional[float]:
         return None
 
 
-def _battery_temp_once(timeout: float = 2.0) -> Optional[float]:
+def _battery_temp_once(timeout: float = TEMPERATURA_TIMEOUT_S) -> Optional[float]:
     for p in _BATTERY_PATHS:
         t = _read_temp_file(p)
         if t is not None:
@@ -627,24 +952,59 @@ def _battery_temp_once(timeout: float = 2.0) -> Optional[float]:
 
 
 class SystemTemperature:
-    """Callable returning the (cached) temperature; the sensor is read in a background thread."""
-    def __init__(self, ttl: float = 15.0, default: float = 30.0, timeout: float = 2.0,
+    """Callable returning the (cached) temperature; the sensor is read in a background thread.
+
+    ttl/timeout/default sono POLITICA dichiarata (costanti TEMPERATURA_*,
+    punto07k), non misure: ``stato()`` distingue il default da una lettura
+    riuscita (il default 30 non si finge piu' una misura). ``__call__``
+    ritorna sempre un float e non blocca mai, come prima.
+    """
+    def __init__(self, ttl: float = TEMPERATURA_TTL_S, default: float = TEMPERATURA_DEFAULT_C,
+                 timeout: float = TEMPERATURA_TIMEOUT_S,
                  reader: Optional[Callable[[float], Optional[float]]] = None) -> None:
-        self._ttl, self._timeout = ttl, timeout
+        for _nome, _val in (("ttl", ttl), ("timeout", timeout)):
+            if not _num_finito(_val) or _val <= 0:
+                raise ValueError("%s deve essere un numero finito > 0 (bool non ammesso): %r" % (_nome, _val))
+        if not _num_finito(default) or not (-20 < default < 120):
+            raise ValueError("default deve essere un numero finito in (-20,120) (bool non ammesso): %r" % (default,))
+        self._ttl, self._timeout = float(ttl), float(timeout)
+        self._default = float(default)
         self._reader = reader or _battery_temp_once
-        self._value = default
+        self._value = self._default
         self._checked = float("-inf")
         self._started = 0.0
         self._busy = False
         self._gen = 0
+        self._last_ok: Optional[float] = None   # monotonic dell'ultima lettura riuscita (None = mai)
+        self._errore = False                    # almeno una lettura fallita senza alcuna misura riuscita
         self._lock = threading.Lock()
+
+    def stato(self) -> Dict[str, Any]:
+        """Provenienza del valore corrente (punto07k, voce 2.7).
+
+        ``sorgente``: "misurata" (valore = ultima lettura riuscita, anche se
+        una lettura successiva e' fallita: l'eta' lo dichiara),
+        "default_mai_misurata", "default_dopo_errore". ``eta_s`` = secondi
+        dall'ultima lettura riuscita, None se mai riuscita.
+        """
+        now = time.monotonic()
+        with self._lock:
+            if self._last_ok is not None:
+                sorgente, eta = "misurata", now - self._last_ok
+            elif self._errore:
+                sorgente, eta = "default_dopo_errore", None
+            else:
+                sorgente, eta = "default_mai_misurata", None
+            return {"temperatura_c": self._value, "sorgente": sorgente, "eta_s": eta,
+                    "ttl_s": self._ttl, "timeout_s": self._timeout,
+                    "default_c": self._default, "lettura_in_corso": self._busy}
 
     def __call__(self) -> float:
         now = time.monotonic()
         gen = 0
         with self._lock:
             value = self._value
-            stuck = self._busy and now - self._started > 30.0
+            stuck = self._busy and now - self._started > TEMPERATURA_STUCK_S
             start = stuck or (not self._busy and now - self._checked >= self._ttl)
             if start:
                 self._busy, self._started = True, now
@@ -670,6 +1030,9 @@ class SystemTemperature:
                 return
             if temp is not None and -20 < temp < 120:
                 self._value = temp
+                self._last_ok = time.monotonic()
+            elif self._last_ok is None:
+                self._errore = True
             self._checked = time.monotonic()
             self._busy = False
 
@@ -677,14 +1040,66 @@ class SystemTemperature:
 BatteryTemperature = SystemTemperature
 
 
-def _thermal_scale(provider: Optional[Callable[[], float]]) -> float:
-    if provider is None:
-        return 1.0
+def _thermal_scale_dettagliato(provider: Optional[Callable[[], float]] = None,
+                               scala: Optional[Any] = None) -> Dict[str, Any]:
+    """Scala termica con provenienza dichiarata (punto07k, voce 2.6).
+
+    Ritorna {scala, temperatura_c (float|None), sorgente in
+    {"provider", "provider_assente", "provider_errore"}, soglia_c (soglia
+    scattata o None), politica: "scala_termica_dichiarata"}.
+
+    ``scala``: coppie (soglia_c, fattore), numeri finiti (bool rifiutato),
+    fattore in (0,1], soglie strettamente decrescenti come SCALA_TERMICA
+    (politica dell'host, non misura). Ordine sbagliato = ValueError:
+    politica impossibile dichiarata (come overlap 07e), mai riordino
+    silenzioso. Sequenza vuota = nessun throttling (scala sempre 1.0).
+
+    Provider assente/errore/valore non numerico/bool/NaN/inf: scala 1.0 ma
+    sorgente dichiarata e temperatura_c None (mai inventata).
+    """
+    coppie = SCALA_TERMICA if scala is None else scala
     try:
-        t = float(provider())
+        coppie = tuple(coppie)
+    except TypeError:
+        raise ValueError("scala deve essere una sequenza di coppie (soglia_c, fattore): %r" % (scala,))
+    prev: Optional[float] = None
+    for coppia in coppie:
+        try:
+            soglia, fattore = coppia
+        except (TypeError, ValueError):
+            raise ValueError("scala: ogni elemento deve essere una coppia (soglia_c, fattore): %r" % (coppia,))
+        if not _num_finito(soglia) or not _num_finito(fattore):
+            raise ValueError("scala: soglia/fattore devono essere numeri finiti (bool non ammesso): %r" % (coppia,))
+        if not (0 < fattore <= 1):
+            raise ValueError("scala: fattore fuori (0,1]: %r" % (coppia,))
+        if prev is not None and soglia >= prev:
+            raise ValueError("scala: soglie non strettamente decrescenti (%r dopo %r): "
+                             "politica impossibile dichiarata" % (soglia, prev))
+        prev = float(soglia)
+    out: Dict[str, Any] = {"scala": 1.0, "temperatura_c": None, "sorgente": "provider_assente",
+                           "soglia_c": None, "politica": "scala_termica_dichiarata"}
+    if provider is None:
+        return out
+    try:
+        raw = provider()
     except Exception:
-        return 1.0
-    return 0.4 if t >= 47 else 0.55 if t >= 45 else 0.7 if t >= 42 else 0.85 if t >= 40 else 1.0
+        out["sorgente"] = "provider_errore"
+        return out
+    if not _num_finito(raw):
+        out["sorgente"] = "provider_errore"
+        return out
+    t = float(raw)
+    out["temperatura_c"], out["sorgente"] = t, "provider"
+    for soglia, fattore in coppie:
+        if t >= soglia:
+            out["scala"], out["soglia_c"] = float(fattore), float(soglia)
+            break
+    return out
+
+
+def _thermal_scale(provider: Optional[Callable[[], float]]) -> float:
+    """Compat: solo la scala; temperatura/sorgente/soglia in _thermal_scale_dettagliato."""
+    return _thermal_scale_dettagliato(provider)["scala"]
 
 
 # ----------------------------------------------------------------------------
@@ -692,11 +1107,19 @@ def _thermal_scale(provider: Optional[Callable[[], float]]) -> float:
 # ----------------------------------------------------------------------------
 @dataclass(frozen=True)
 class Chunk:
-    """A [start, end) slice of ``source``; text is copied only when ``.text`` is read."""
+    """A [start, end) slice of ``source``; text is copied only when ``.text`` is read.
+
+    ``oversize``/``oversize_reason``: dichiarazione (default False/"") per il
+    chunk Python che supera il tetto perche' l'unita' logica e' indivisibile;
+    la reason riporta chars/max e tokens/max effettivi. I chunk normali hanno
+    oversize=False e reason vuota.
+    """
     source: str = field(repr=False)
     start: int = 0
     end: int = 0
     kind: str = "text"
+    oversize: bool = False
+    oversize_reason: str = ""
 
     @property
     def text(self) -> str:
@@ -713,38 +1136,85 @@ def _shrink(start: int, end: int, tokens: int, max_tokens: int) -> int:
     length = end - start
     if length <= 1 or tokens <= 0:
         return end
+    # 0.95 is a declared safety policy against token-estimate error, NOT a
+    # measurement. Progress invariant: at least 1 character per step (no
+    # length//10 minimum reduction any more).
     new = int(length * max_tokens / tokens * 0.95)
-    new = min(new, length - max(1, length // 10))
+    new = min(new, length - 1)
     return start + max(1, new)
 
 
 def _fit_tokens(text: str, start: int, end: int, max_tokens: int, counter: Optional[Any], kind: str) -> int:
-    for _ in range(6):
-        if end - start <= 1:
-            break
+    # Convergence comes from the real count: repeat until tokens <= max_tokens
+    # or length 1. 64 turns is ONLY a declared anti-loop safety guard; if it
+    # trips without converging we log the real numbers, never pretend success.
+    turns = 0
+    while end - start > 1:
         tokens = _count(text[start:end], kind, counter)
         if tokens <= max_tokens:
-            break
+            return end
         end = _shrink(start, end, tokens, max_tokens)
+        turns += 1
+        if turns >= 64:
+            tokens = _count(text[start:end], kind, counter)
+            if end - start > 1 and tokens > max_tokens:
+                log.warning("_fit_tokens: anti-loop guard (64 turns) tripped without convergence: "
+                            "start=%d end=%d tokens=%d max_tokens=%d", start, end, tokens, max_tokens)
+            break
     return end
 
 
-def iter_chunks(text: str, name: str = "text", *, kind: Optional[str] = None, max_chars: int = 3000,
-                max_tokens: int = 800, min_chars: int = 300, overlap: int = 120,
+def iter_chunks(text: str, name: str = "text", *, kind: Optional[str] = None,
+                max_chars: Optional[int] = None, max_tokens: Optional[int] = None,
+                min_chars: int = 1, overlap: int = 0,
                 token_counter: Optional[Any] = None,
                 temperature_provider: Optional[Callable[[], float]] = None) -> Iterator[Chunk]:
+    """max_chars/max_tokens are REQUIRED caller policy (explicit or measured
+    profile): no 3000/800 default is a measurement. min_chars=1 is the declared
+    structural minimum; overlap=0 is the declared structural choice (no
+    duplication unless asked).
+
+    Python: l'unita' logica (stringa/docstring/parentesi) e' indivisibile. Se
+    nessun confine cade nella finestra il chunk arriva alla prima fine di riga
+    logica utile oltre il tetto (minimo indispensabile) ed e' dichiarato con
+    ``oversize=True`` e ``oversize_reason`` (chars/max e tokens/max effettivi);
+    se tokenize fallisce, il resto e' un'unica unita' indivisibile dichiarata.
+    Text/json/jsonish: comportamento invariato."""
+    missing = [n for n, v in (("max_chars", max_chars), ("max_tokens", max_tokens)) if v is None]
+    if missing:
+        raise ValueError("iter_chunks/split_text: parametri obbligatori mancanti: %s. "
+                         "Passare una politica esplicita del chiamante o valori dal profilo "
+                         "misurato (matrioska_profile); nessun default e' una misura."
+                         % ", ".join(missing))
     if max_chars < 1 or max_tokens < 1 or overlap < 0 or min_chars < 0:
         raise ValueError("max_chars/max_tokens must be >= 1, overlap/min_chars >= 0")
+    if overlap >= max_chars:
+        # Politica impossibile dichiarata: overlap >= chunk farebbe avanzare
+        # di 1 carattere a chunk (esplosione quasi-duplicati). Errore, non degrado.
+        raise ValueError("overlap (%d) deve essere < max_chars (%d): politica impossibile dichiarata" % (overlap, max_chars))
     if not text:
         return
     kind = kind or detect_kind(text, name)
-    offs, prios = _boundaries(text, kind)
+    py_indivisibile = False
+    if kind == "python":
+        pairs = _python_boundaries(text)
+        if pairs is None:
+            # tokenize fallito: niente tagli testo arbitrari dentro unita'
+            # Python; il resto del testo e' indivisibile dichiarato.
+            py_indivisibile = True
+            pairs = []
+        pairs.sort()
+        offs, prios = [o for o, _ in pairs], [p for _, p in pairs]
+    else:
+        offs, prios = _boundaries(text, kind)
     n, start = len(text), 0
     while start < n:
         scale = _thermal_scale(temperature_provider)
         eff_chars = max(1, int(max_chars * scale))
         eff_tokens = max(1, int(max_tokens * scale))
-        min_c = max(1, min(min_chars, eff_chars // 2))
+        # If an explicit min_chars exceeds eff_chars, the eff_chars ceiling wins
+        # (declared); floor 1 is the structural minimum. No universal eff_chars//2.
+        min_c = max(1, min(min_chars, eff_chars))
         hard_end = _fit_tokens(text, start, min(n, start + eff_chars), eff_tokens, token_counter, kind)
         if hard_end >= n:
             end = n
@@ -752,37 +1222,55 @@ def iter_chunks(text: str, name: str = "text", *, kind: Optional[str] = None, ma
             lo = bisect.bisect_left(offs, start + min_c)
             hi = bisect.bisect_right(offs, hard_end)
             if lo >= hi:
-                if kind in ("json", "jsonish") and hi > 0 and offs[hi - 1] > start:
+                if kind == "python":
+                    if hi > 0 and offs[hi - 1] > start:
+                        # confine logico <= hard_end ma prima di start+min_c:
+                        # chunk piu' piccolo, non oversize (mai taglio arbitrario)
+                        end = offs[hi - 1]
+                    else:
+                        # unita' indivisibile: primo confine logico oltre
+                        # hard_end; se non esiste, fine testo (oversize dichiarato)
+                        end = offs[hi] if hi < len(offs) else n
+                elif kind in ("json", "jsonish") and hi > 0 and offs[hi - 1] > start:
                     end = offs[hi - 1]            # a real cut closer than min_chars beats a cut inside a string
                 else:
                     end = _soft_cut(text, start + min_c, hard_end, kind)
             else:
-                # best boundary inside the last 30% of the window; else simply the latest one
-                near = start + max(min_c, int((hard_end - start) * 0.7))
-                best = None
-                for i in range(hi - 1, lo - 1, -1):
-                    if offs[i] < near:
-                        break
-                    if best is None or prios[i] > prios[best]:
+                # Among the real boundaries in [start+min_c, hard_end]: highest
+                # priority wins; on a tie the latest one (fullest chunk). No 0.7.
+                best = hi - 1
+                for i in range(hi - 2, lo - 1, -1):
+                    if prios[i] > prios[best]:
                         best = i
-                end = offs[best] if best is not None else offs[hi - 1]
+                end = offs[best]
         if kind in ("json", "jsonish"):
             end = _escape_safe(text, end, start)
         end = max(end, start + 1)
+        oversize, oversize_reason = False, ""
+        if kind == "python" and end > hard_end:
+            toks = _count(text[start:end], kind, token_counter)
+            oversize = True
+            oversize_reason = ("unita' logica Python indivisibile: chars=%d/max=%d tokens=%d/max=%d"
+                               % (end - start, eff_chars, toks, eff_tokens))
+            if py_indivisibile:
+                oversize_reason += " (tokenize fallito: nessun confine logico disponibile)"
         if text[start:end].strip():
-            yield Chunk(text, start, end, kind)
+            yield Chunk(text, start, end, kind, oversize, oversize_reason)
         if end >= n:
             return
-        nxt = end
-        if overlap:
-            target = max(end - overlap, start + (end - start + 1) // 2)
-            i = bisect.bisect_left(offs, target)
-            if i < len(offs) and offs[i] < end:
-                nxt = offs[i]
-            elif kind == "text":
-                k = text.find(" ", target, end)
-                if k != -1:
-                    nxt = k + 1
+        # Overlap target is exactly end-overlap (no half-chunk clamp). Progress
+        # is guaranteed: if overlap >= chunk length (or no useful boundary) we
+        # advance 1 structural char (declared). Never an infinite loop; with
+        # overlap text repeats, without overlap coverage is contiguous.
+        nxt = end - overlap if overlap else end
+        if kind == "python" and overlap and nxt < end:
+            # l'overlap non puo' iniziare dentro un'unita' logica: allinea al
+            # confine logico precedente utile (> start); se non esiste, niente
+            # overlap per questo passo (avanza a end), mai start+1 dentro unita'.
+            i = bisect.bisect_right(offs, nxt) - 1
+            nxt = offs[i] if i >= 0 and offs[i] > start else end
+        if nxt <= start:
+            nxt = start + 1
         start = nxt
 
 
@@ -793,10 +1281,12 @@ def split_text(text: str, name: str = "text", **options: Any) -> List[Chunk]:
 # ----------------------------------------------------------------------------
 # Hardware profile: measured speed per (server, model), saved atomically, reused 24h
 # ----------------------------------------------------------------------------
-_PROFILE_TTL = 24 * 3600
+_PROFILE_TTL = PROFILO_TTL_S   # alias storico (punto07l): zero rotture per chi importa _PROFILE_TTL
 _PROFILE_LOCK = threading.Lock()
-_PROFILE_MEM: Dict[str, Dict[str, float]] = {}
+_PROFILE_MEM: Dict[str, Dict[str, Any]] = {}
 _PROFILE_STATE = {"loaded": False}
+_CAMPI_PROFILO = ("tps", "prefill_tps", "msg_overhead", "cpt", "floor")
+_EVIDENZA_PROFILO = ("ts_campi", "campioni", "ultimo_grezzo")
 
 
 def _profile_path() -> Optional[Path]:
@@ -822,9 +1312,38 @@ def _profile_load_locked() -> None:
         if not isinstance(entries, dict):
             raise ValueError("unexpected shape")
         now = time.time()
+        scadute = 0
         for k, v in entries.items():
-            if isinstance(v, dict) and now - float(v.get("ts", 0)) <= _PROFILE_TTL:
-                _PROFILE_MEM[k] = {kk: float(vv) for kk, vv in v.items() if isinstance(vv, (int, float))}
+            if not isinstance(v, dict):
+                continue
+            if now - float(v.get("ts", 0)) > PROFILO_TTL_S:
+                scadute += 1      # entry scaduta: non caricata, esito invariato (punto07l)
+                continue
+            # Punto07l: i dict annidati noti (sospetti + evidenza per campo)
+            # sopravvivono al ricarico; prefill_id resta bool, mai float(True)=1.0.
+            entry: Dict[str, Any] = {}
+            for kk, vv in v.items():
+                if kk == "prefill_id":
+                    if isinstance(vv, bool):
+                        entry[kk] = vv
+                elif kk == "sospetti" and isinstance(vv, dict):
+                    sub = {}
+                    for a, b in vv.items():
+                        if isinstance(b, dict):
+                            nums = {x: float(y) for x, y in b.items() if _num_finito(y)}
+                            if nums:
+                                sub[a] = nums
+                    if sub:
+                        entry[kk] = sub
+                elif kk in _EVIDENZA_PROFILO and isinstance(vv, dict):
+                    nums = {x: float(y) for x, y in vv.items() if _num_finito(y)}
+                    if nums:
+                        entry[kk] = nums
+                elif _num_finito(vv):
+                    entry[kk] = float(vv)
+            _PROFILE_MEM[k] = entry
+        if scadute:
+            log.debug("hardware profile: %d entry scadute non caricate (TTL %.0fs)", scadute, PROFILO_TTL_S)
     except (ValueError, TypeError, OSError) as exc:
         log.warning("hardware profile unreadable (%s): discarded", exc)
         try:
@@ -833,35 +1352,129 @@ def _profile_load_locked() -> None:
             pass
 
 
-def profile_get(key: str) -> Optional[Dict[str, float]]:
+def _profile_copia(v: Dict[str, Any]) -> Dict[str, Any]:
+    """Copia difensiva della entry: i dict annidati (sospetti/evidenza) non
+    devono essere condivisi col magazzino interno."""
+    out: Dict[str, Any] = {}
+    for a, b in v.items():
+        if isinstance(b, dict):
+            out[a] = {x: (dict(y) if isinstance(y, dict) else y) for x, y in b.items()}
+        else:
+            out[a] = b
+    return out
+
+
+def _valida_ttl_profilo(ttl_s: Optional[float]) -> float:
+    if ttl_s is None:
+        ttl_s = PROFILO_TTL_S
+    if not _num_finito(ttl_s) or ttl_s <= 0:
+        raise ValueError("ttl_s deve essere un numero finito > 0 (bool non ammesso): %r" % (ttl_s,))
+    return float(ttl_s)
+
+
+def profile_get(key: str, ttl_s: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """Entry di profilo fresca come dict copia, altrimenti None.
+
+    ``ttl_s`` default PROFILO_TTL_S: politica dichiarata, non una misura
+    (punto07l); numero finito > 0, bool rifiutato (ValueError). Comportamento
+    default identico allo storico. None non distingue assente da scaduto:
+    per quello usa profile_get_dettagliato.
+    """
+    ttl = _valida_ttl_profilo(ttl_s)
     with _PROFILE_LOCK:
         _profile_load_locked()
         v = _PROFILE_MEM.get(key)
-        if v and time.time() - v.get("ts", 0) <= _PROFILE_TTL:
-            return dict(v)
+        if v and time.time() - v.get("ts", 0) <= ttl:
+            return _profile_copia(v)
     return None
+
+
+def profile_get_dettagliato(key: str, ttl_s: Optional[float] = None) -> Dict[str, Any]:
+    """Profilo con evidenza, sempre un dict: scaduto != assente (punto07l).
+
+    TTL = politica dichiarata (PROFILO_TTL_S o ttl_s esplicito); eta'/campioni/
+    ultimo_grezzo = evidenza misurata registrata da profile_update. Campi senza
+    evidenza (entry legacy) hanno eta_s/campioni/ultimo_grezzo None, non inventati.
+    Entry scaduta: presente False, scaduto True, eta_s vera e valori conservati
+    (profile_get resta None). Assente: presente False, scaduto False, campi {}.
+    """
+    ttl = _valida_ttl_profilo(ttl_s)
+    with _PROFILE_LOCK:
+        _profile_load_locked()
+        v = _PROFILE_MEM.get(key)
+        if not v:
+            return {"presente": False, "scaduto": False, "eta_s": None,
+                    "ttl_s": ttl, "politica": "ttl_profilo_dichiarato", "campi": {}}
+        now = time.time()
+        eta = now - float(v.get("ts", 0))
+        scaduto = eta > ttl
+        ts_campi = v.get("ts_campi") or {}
+        campioni = v.get("campioni") or {}
+        grezzo = v.get("ultimo_grezzo") or {}
+        campi: Dict[str, Any] = {}
+        for name in _CAMPI_PROFILO:
+            if name not in v:
+                continue
+            ts_c = ts_campi.get(name)
+            n = campioni.get(name)
+            g = grezzo.get(name)
+            campi[name] = {
+                "valore": v[name],
+                "eta_s": (now - float(ts_c)) if _num_finito(ts_c) else None,
+                "campioni": int(n) if _num_finito(n) else None,
+                "ultimo_grezzo": float(g) if _num_finito(g) else None,
+            }
+        return {"presente": not scaduto, "scaduto": scaduto, "eta_s": eta,
+                "ttl_s": ttl, "politica": "ttl_profilo_dichiarato", "campi": campi}
 
 
 def profile_update(key: str, tps: Optional[float] = None, prefill_tps: Optional[float] = None,
                    persist: bool = True, overhead: Optional[float] = None,
                    pessimistic: bool = False, cpt: Optional[float] = None,
                    floor: Optional[float] = None, force: bool = False,
-                   authoritative: bool = False) -> None:
+                   authoritative: bool = False, peso_nuovo: Optional[float] = None,
+                   salvataggio_min_s: Optional[float] = None) -> None:
     """Merge a measurement into the per-(server, model) profile.
 
     ``pessimistic=True`` keeps the SLOWEST prefill seen instead of averaging it.
     A prompt served from the server KV cache reports a full prompt_n with a
     near-zero TTFT: averaging that would teach a prefill speed 100x too high and
     make the watchdog abort requests that are still alive.
+
+    ``peso_nuovo`` (default PROFILO_PESO_NUOVO=0.3) e ``salvataggio_min_s``
+    (default PROFILO_SALVATAGGIO_MIN_S=60) sono politica dichiarata, non misure
+    (punto07l): numeri finiti, peso in (0,1], salvataggio >= 0, bool rifiutato
+    (ValueError). Fusione: (1-peso)*vecchio + peso*nuovo; pessimistic/
+    authoritative invariati. Le soglie di sospetto vengono da
+    PROFILO_SOGLIE_SOSPETTO (floor senza soglia: mai sospetto).
+
+    Evidenza misurata per campo, a ogni update accettato (>0): "ts_campi"
+    (timestamp dell'ultimo update di QUEL campo), "campioni" (conteggio update
+    accettati), "ultimo_grezzo" (ultimo valore grezzo prima della fusione).
     """
+    if peso_nuovo is None:
+        peso_nuovo = PROFILO_PESO_NUOVO
+    if salvataggio_min_s is None:
+        salvataggio_min_s = PROFILO_SALVATAGGIO_MIN_S
+    if not _num_finito(peso_nuovo) or not (0.0 < peso_nuovo <= 1.0):
+        raise ValueError("peso_nuovo deve essere un numero finito in (0, 1] (bool non ammesso): %r" % (peso_nuovo,))
+    if not _num_finito(salvataggio_min_s) or salvataggio_min_s < 0:
+        raise ValueError("salvataggio_min_s deve essere un numero finito >= 0 (bool non ammesso): %r" % (salvataggio_min_s,))
     with _PROFILE_LOCK:
         _profile_load_locked()
         v = _PROFILE_MEM.setdefault(key, {})
-        for name, val, cap in (("tps", tps, 5000.0), ("prefill_tps", prefill_tps, 5000.0),
-                               ("msg_overhead", overhead, 64.0), ("cpt", cpt, float("inf")),
-                               ("floor", floor, float("inf"))):
+        now = time.time()
+        # Punto07b (3.2): no silent caps. A value beyond the declared
+        # suspicion threshold is kept raw and recorded in "sospetti".
+        for name, val in (("tps", tps), ("prefill_tps", prefill_tps),
+                          ("msg_overhead", overhead), ("cpt", cpt), ("floor", floor)):
             if val and val > 0:
-                val = float(val) if authoritative else min(float(val), cap)
+                val = float(val)
+                soglia = PROFILO_SOGLIE_SOSPETTO.get(name, float("inf"))
+                if val > soglia:
+                    v.setdefault("sospetti", {})[name] = {
+                        "valore_grezzo": val, "soglia_sospetto": soglia,
+                        "timestamp": now}
                 if name not in v or authoritative:
                     v[name] = val
                 elif name == "prefill_tps" and pessimistic:
@@ -869,14 +1482,17 @@ def profile_update(key: str, tps: Optional[float] = None, prefill_tps: Optional[
                 elif name == "floor" and pessimistic:
                     v[name] = max(v[name], val)
                 else:
-                    v[name] = 0.7 * v[name] + 0.3 * val
+                    v[name] = (1.0 - peso_nuovo) * v[name] + peso_nuovo * val
+                v.setdefault("ts_campi", {})[name] = now
+                v.setdefault("campioni", {})[name] = int(v.get("campioni", {}).get(name, 0)) + 1
+                v.setdefault("ultimo_grezzo", {})[name] = val
         if authoritative and prefill_tps:
             v["prefill_id"] = True
-        v["ts"] = time.time()
+        v["ts"] = now
         p = _profile_path()
         if not persist or p is None:
             return
-        if not force and time.time() - v.get("_saved", 0) < 60:
+        if not force and time.time() - v.get("_saved", 0) < salvataggio_min_s:
             return
         v["_saved"] = time.time()
         try:
@@ -893,28 +1509,44 @@ def profile_update(key: str, tps: Optional[float] = None, prefill_tps: Optional[
 # ----------------------------------------------------------------------------
 _MODEL_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _MODEL_LOCK = threading.Lock()
-_MODEL_TTL = 60.0
-_MODEL_RETRY = 5.0
+# TTL/retry della cache modello: politica dichiarata MODEL_CACHE_TTL_S /
+# MODEL_CACHE_RETRY_S (punto07k, ex _MODEL_TTL/_MODEL_RETRY, zero usi esterni).
 
 
 class _Unreachable(Exception):
     pass
 
 
-def _find_n_ctx(obj: Any, depth: int = 0) -> int:
-    if depth > 4:
+def _find_n_ctx(obj: Any, depth: int = 0, max_depth: Optional[int] = None,
+                max_items: Optional[int] = None) -> int:
+    """Cerca n_ctx in una risposta JSON del server.
+
+    ``max_depth``/``max_items`` (default FIND_N_CTX_MAX_DEPTH=4 /
+    FIND_N_CTX_MAX_ITEMS=4, politica dichiarata, non misura): oltre i limiti
+    il valore e' "non cercato", NON "assente" — 0 significa che la ricerca
+    non e' arrivata fin li', non che il server non ha un n_ctx. Interi >= 0,
+    bool rifiutato (ValueError). Comportamento default identico allo storico.
+    """
+    if max_depth is None:
+        max_depth = FIND_N_CTX_MAX_DEPTH
+    if max_items is None:
+        max_items = FIND_N_CTX_MAX_ITEMS
+    for _nome, _val in (("max_depth", max_depth), ("max_items", max_items)):
+        if isinstance(_val, bool) or not isinstance(_val, int) or _val < 0:
+            raise ValueError("%s deve essere un intero >= 0 (bool non ammesso): %r" % (_nome, _val))
+    if depth > max_depth:
         return 0
     if isinstance(obj, dict):
         v = obj.get("n_ctx")
         if isinstance(v, int) and not isinstance(v, bool) and v > 0:
             return v
         for val in obj.values():
-            r = _find_n_ctx(val, depth + 1)
+            r = _find_n_ctx(val, depth + 1, max_depth, max_items)
             if r:
                 return r
     elif isinstance(obj, list):
-        for val in obj[:4]:
-            r = _find_n_ctx(val, depth + 1)
+        for val in obj[:max_items]:
+            r = _find_n_ctx(val, depth + 1, max_depth, max_items)
             if r:
                 return r
     return 0
@@ -922,14 +1554,14 @@ def _find_n_ctx(obj: Any, depth: int = 0) -> int:
 
 def _probe_server(base_url: str, timeout: float) -> Tuple[int, str, bool]:
     root = _root_url(base_url)
-    deadline = time.monotonic() + max(0.5, timeout)
+    deadline = time.monotonic() + max(PROBE_DEADLINE_MIN_S, timeout)
 
     def get(path: str) -> Any:
         left = deadline - time.monotonic()
         if left <= 0:
             return None
         try:
-            return _http_json(root + path, timeout=max(0.2, left))
+            return _http_json(root + path, timeout=max(PROBE_GET_MIN_S, left))
         except urllib.error.HTTPError:
             return None
         except ValueError:
@@ -959,8 +1591,8 @@ def _probe_server(base_url: str, timeout: float) -> Tuple[int, str, bool]:
         # the context ACTUALLY allocated to the loaded model. /api/show is NOT
         # used on purpose: it reports the model maximum (e.g. 32768) while the
         # server allocates 4k by default under 24 GiB, so trusting it would
-        # over-budget. If the model is not loaded yet we keep the cautious
-        # fallback; the next probe learns the real value once it is.
+        # over-budget. If the model is not loaded yet n_ctx stays unknown
+        # (None, punto07f); the next probe learns the real value once it is.
         if not n_ctx and model:
             j = get("/api/ps")
             models = j.get("models") if isinstance(j, dict) else None
@@ -978,12 +1610,19 @@ def _probe_server(base_url: str, timeout: float) -> Tuple[int, str, bool]:
         log.debug("server not reachable for n_ctx probe: %s", exc)
         return n_ctx, model, False
     return n_ctx, model, True
-def _classify(n_ctx: int) -> str:
+def _classify(n_ctx: Optional[int]) -> str:
+    # Solo etichetta display: NON guida decisioni (punto07f). Nessun consumatore
+    # decide su small/medium/large; le decisioni usano l'n_ctx reale.
+    if n_ctx is None:
+        return "unknown"
     return "small-8k" if n_ctx <= 8192 else "medium-32k" if n_ctx <= 32768 else "large-128k"
 
 
 def get_model_info(base_url: str = DEFAULT_BASE_URL, *, n_ctx: Optional[int] = None,
-                   refresh: bool = False, timeout: float = 2.0) -> Dict[str, Any]:
+                   refresh: bool = False, timeout: float = MODEL_INFO_TIMEOUT_S) -> Dict[str, Any]:
+    """Model/window info. n_ctx sconosciuto = None esplicito (punto07f):
+    {"n_ctx": None, "type": "unknown", "detected": False, "source": "unknown"}.
+    Mai un numero inventato (il vecchio fallback 4096 e' abolito)."""
     base = _check_base_url(base_url)
     if n_ctx:
         return {"n_ctx": int(n_ctx), "model": "unknown", "type": _classify(int(n_ctx)),
@@ -997,22 +1636,78 @@ def get_model_info(base_url: str = DEFAULT_BASE_URL, *, n_ctx: Optional[int] = N
     if not found and hit and hit[1]["detected"]:
         info = dict(hit[1])                       # transient failure: keep what we knew
     else:
-        size = found or FALLBACK_N_CTX
-        info = {"n_ctx": size, "model": model or "unknown", "type": _classify(size),
-                "base_url": base, "detected": bool(found), "source": "server" if found else "fallback"}
+        # Un info sconosciuto in cache non maschera un rilevamento successivo:
+        # solo un detected vince sul transient failure; il TTL retry resta.
+        info = {"n_ctx": found or None, "model": model or "unknown", "type": _classify(found or None),
+                "base_url": base, "detected": bool(found), "source": "server" if found else "unknown"}
     with _MODEL_LOCK:
-        _MODEL_CACHE[base] = (now + (_MODEL_TTL if reachable else _MODEL_RETRY), info)
+        _MODEL_CACHE[base] = (now + (MODEL_CACHE_TTL_S if reachable else MODEL_CACHE_RETRY_S), info)
     return dict(info)
 
 
-def get_n_ctx(base_url: str = DEFAULT_BASE_URL) -> Tuple[int, str, str]:
+def get_n_ctx(base_url: str = DEFAULT_BASE_URL) -> Tuple[Optional[int], str, str]:
+    """(n_ctx, model, type). n_ctx e' None quando sconosciuto (punto07f):
+    nessun numero inventato; type e' "unknown" in quel caso."""
     info = get_model_info(base_url)
     return info["n_ctx"], info["model"], info["type"]
 
 
-def plan_budget(n_ctx: int, prompt_tokens: int, *, max_tokens: Optional[int] = None,
+def finestra_utilizzabile(n_ctx: Optional[int], *, overhead_token: Optional[float] = None,
+                          riserva_token: float = 0,
+                          frazione_politica: float = CTX_MARGIN) -> Dict[str, Any]:
+    """Finestra utilizzabile con provenienza dichiarata (punto07g, voci 1.2/1.3).
+
+    - ``overhead_token`` dichiarato/misurato dal chiamante: usable =
+      n_ctx - overhead_token - riserva_token, valore REALE (anche <= 0,
+      nessun pavimento); la frazione NON si applica in questo ramo.
+    - ``overhead_token`` None: usable = int(n_ctx * frazione_politica).
+      La frazione e' POLITICA dichiarata configurabile (default CTX_MARGIN),
+      non una misura dell'overhead reale: un overhead dichiarato dal
+      chiamante la sostituisce.
+    - ``n_ctx`` None: usable/margine_token None, sorgente "assente":
+      nessun numero inventato (punto07f).
+
+    I consumatori interni che sottraggono gia' prompt/riserva a valle NON
+    passano overhead_token qui (doppio conteggio): il ramo overhead e' per
+    chiamanti che lo dichiarano esplicitamente.
+    """
+    if not (0 < frazione_politica <= 1):
+        raise ValueError("frazione_politica fuori (0,1]: %r" % (frazione_politica,))
+    if overhead_token is not None and overhead_token < 0:
+        raise ValueError("overhead_token negativo: %r" % (overhead_token,))
+    if riserva_token < 0:
+        raise ValueError("riserva_token negativo: %r" % (riserva_token,))
+    ingressi = {"n_ctx": n_ctx, "overhead_token": overhead_token,
+                "riserva_token": riserva_token, "frazione_politica": frazione_politica}
+    if n_ctx is None:
+        return {"usable": None, "margine_token": None, "sorgente": "assente",
+                "motivo": "n_ctx sconosciuto",
+                "formula": "usable = n_ctx - overhead_token - riserva_token se overhead dichiarato, "
+                           "altrimenti int(n_ctx * frazione_politica); n_ctx assente: nessun numero inventato",
+                "ingressi": ingressi}
+    if n_ctx <= 0:
+        raise ValueError("n_ctx non positivo: %r (n_ctx sconosciuto = None, unico assente ammesso)" % (n_ctx,))
+    if overhead_token is not None:
+        usable = n_ctx - overhead_token - riserva_token
+        margine = overhead_token + riserva_token
+        return {"usable": usable, "margine_token": margine,
+                "sorgente": "overhead_riserva_dichiarati", "motivo": "",
+                "formula": "usable = n_ctx - overhead_token - riserva_token = %s - %s - %s = %s"
+                           % (n_ctx, overhead_token, riserva_token, usable),
+                "ingressi": ingressi}
+    usable = int(n_ctx * frazione_politica)
+    margine = n_ctx - usable
+    return {"usable": usable, "margine_token": margine,
+            "sorgente": "politica_dichiarata_frazione_non_misura", "motivo": "",
+            "formula": "usable = int(n_ctx * frazione_politica) = int(%s * %s) = %s"
+                       % (n_ctx, frazione_politica, usable),
+            "ingressi": ingressi}
+
+
+def plan_budget(n_ctx: Optional[int], prompt_tokens: int, *, max_tokens: Optional[int] = None,
                 tps: Optional[float] = None, target_seconds: Optional[float] = None,
-                margin: float = CTX_MARGIN) -> Dict[str, Any]:
+                margin: float = CTX_MARGIN, overhead_token: Optional[float] = None,
+                min_out_tokens: int = MIN_OUT_TOKENS) -> Dict[str, Any]:
     """Output budget for ONE generation turn.
 
     The budget is the free space in the context window (capped only by
@@ -1020,48 +1715,213 @@ def plan_budget(n_ctx: int, prompt_tokens: int, *, max_tokens: Optional[int] = N
     for a time budget). There is no fixed ceiling: a request that fits the
     window is never cut to an arbitrary number of tokens. If ``max_tokens``
     is larger than the free space, the caller sees it in ``crushed``.
+
+    n_ctx sconosciuto (None, punto07f): piano NON verificato, nessun numero
+    inventato: usable/free None, fits None, verificato False con motivo.
+    max_out resta il max_tokens richiesto (0 = lascia decidere al server).
+
+    Margine (punto07g): usable viene da finestra_utilizzabile. ``margin`` e'
+    la frazione di politica dichiarata (non una misura); ``overhead_token``
+    dichiarato/misurato dal chiamante la sostituisce (usable reale, anche
+    <= 0). ``min_out_tokens`` (default MIN_OUT_TOKENS = 64, politica
+    dichiarata, configurabile) e' la soglia sotto cui fits e' False.
     """
-    usable = int(n_ctx * margin)
+    if min_out_tokens < 0:
+        raise ValueError("min_out_tokens negativo: %r" % (min_out_tokens,))
+    fin = finestra_utilizzabile(n_ctx, overhead_token=overhead_token, frazione_politica=margin)
+    politica = {"margin": margin, "min_out_tokens": min_out_tokens,
+                "margine_token": fin["margine_token"], "sorgente_margine": fin["sorgente"],
+                "overhead_token": overhead_token,
+                "sorgente": "politica_dichiarata_non_misura",
+                "target_seconds": target_seconds, "tps": tps}
+    if n_ctx is None:
+        return {"usable": None, "free": None,
+                "max_out": int(max_tokens) if max_tokens else 0, "fits": None,
+                "requested": int(max_tokens) if max_tokens else None, "crushed": False,
+                "verificato": False,
+                "motivo": "n_ctx sconosciuto: budget non verificato, nessuna finestra inventata",
+                "politica": politica}
+    usable = fin["usable"]
     free = usable - int(prompt_tokens)
     out = int(max_tokens) if max_tokens else max(free, 0)
     if not max_tokens and target_seconds and tps and tps > 0:
-        out = min(out, max(256, int(tps * target_seconds)))
+        # Punto07b (1.11): no universal 256-token floor; the time budget
+        # is tps*target_seconds, declared in the result.
+        out = min(out, int(tps * target_seconds))
     out = max(0, min(out, free))
-    return {"usable": usable, "free": free, "max_out": out, "fits": free >= MIN_OUT_TOKENS, "requested": int(max_tokens) if max_tokens else None, "crushed": bool(max_tokens) and int(max_tokens) > free}
+    return {"usable": usable, "free": free, "max_out": out, "fits": free >= min_out_tokens, "requested": int(max_tokens) if max_tokens else None, "crushed": bool(max_tokens) and int(max_tokens) > free,
+            "verificato": True,
+            "politica": politica}
+
+
+def calcola_timeout_adattivo_dettagliato(prompt_tokens: int = 0, max_tokens: int = 512, temp: Optional[float] = None,
+                                         tps_reale: Optional[float] = None, prefill_tps: Optional[float] = None,
+                                         minimo: float = 300.0, massimo: float = 6 * 3600.0,
+                                         modalita_tartaruga: bool = False) -> Dict[str, Any]:
+    """Timeout adattivo con evidenza: ogni addendo dichiara misura o politica.
+
+    Numeri identici a ``calcola_timeout_adattivo`` per ogni input (incluso
+    ``BOCCONCINI_NO_TIMEOUT=1``). ``gen``/``prefill`` distinguono la misura dal
+    fallback/derivato dichiarato; ``limitato_da`` dice se minimo/massimo hanno
+    tagliato il totale. Il timeout e' politica dichiarata, non una misura.
+    """
+    tartaruga = bool(modalita_tartaruga or os.environ.get("BOCCONCINI_NO_TIMEOUT") == "1")
+    if tps_reale and tps_reale > 0:
+        gen, gen_sorgente = tps_reale, "misurato"
+    else:
+        gen, gen_sorgente = GEN_FALLBACK_TPS, "fallback_dichiarato"
+    if prefill_tps and prefill_tps > 0:
+        pre, pre_sorgente = prefill_tps / TIMEOUT_PREFILL_DIVISORE, "misurato_diviso"
+    else:
+        pre, pre_sorgente = max(gen * TIMEOUT_PREFILL_FATTORE_GEN, TIMEOUT_PREFILL_MIN), "derivato_da_gen"
+    heat = 1.0
+    for soglia, fattore in reversed(TIMEOUT_CALORE_SOGLIE):
+        if temp is not None and temp >= soglia:
+            heat = fattore
+            break
+    atteso = max(0, prompt_tokens) / pre + max(1, max_tokens) / gen
+    total = TIMEOUT_BASE_S + TIMEOUT_FATTORE * heat * atteso
+    if tartaruga:
+        timeout_s, limitato_da = TIMEOUT_TARTARUGA_S, None
+    else:
+        timeout_s = float(min(massimo, max(minimo, total)))
+        if timeout_s == massimo and total > massimo:
+            limitato_da = "massimo"
+        elif timeout_s == minimo and total < minimo:
+            limitato_da = "minimo"
+        else:
+            limitato_da = None
+    return {"timeout_s": timeout_s,
+            "gen": {"valore": gen, "sorgente": gen_sorgente},
+            "prefill": {"valore": pre, "sorgente": pre_sorgente},
+            "calore": {"temp": temp, "fattore": heat},
+            "base_s": TIMEOUT_BASE_S, "fattore": TIMEOUT_FATTORE, "atteso_s": atteso,
+            "minimo": minimo, "massimo": massimo, "limitato_da": limitato_da,
+            "tartaruga": tartaruga, "politica": "timeout_dichiarato_non_misura"}
 
 
 def calcola_timeout_adattivo(prompt_tokens: int = 0, max_tokens: int = 512, temp: Optional[float] = None,
                              tps_reale: Optional[float] = None, prefill_tps: Optional[float] = None,
                              minimo: float = 300.0, massimo: float = 6 * 3600.0,
                              modalita_tartaruga: bool = False) -> float:
-    """Generous upper bound for one request (3x the expected time, floor ``minimo``)."""
-    if modalita_tartaruga or os.environ.get("BOCCONCINI_NO_TIMEOUT") == "1":
-        return 86400.0
-    gen = tps_reale if tps_reale and tps_reale > 0 else 2.0
-    pre = prefill_tps / 3.0 if prefill_tps and prefill_tps > 0 else max(gen * 5.0, 10.0)
-    heat = 2.0 if temp is not None and temp >= 45 else 1.5 if temp is not None and temp >= 42 else 1.0
-    total = 30.0 + 3.0 * heat * (max(0, prompt_tokens) / pre + max(1, max_tokens) / gen)
-    return float(min(massimo, max(minimo, total)))
+    """Generous upper bound for one request (3x the expected time, floor ``minimo``).
+
+    Wrapper storico: i numeri sono identici a ``calcola_timeout_adattivo_dettagliato``,
+    che espone l'evidenza (misura vs fallback/politica dichiarata).
+    """
+    return calcola_timeout_adattivo_dettagliato(prompt_tokens, max_tokens, temp, tps_reale, prefill_tps,
+                                                minimo, massimo, modalita_tartaruga)["timeout_s"]
 
 
 class SpeedLearner:
-    def __init__(self,prefill_tps=6.0,gen_tps=2.0,alpha=0.35):
-        self.prefill_tps=float(prefill_tps); self.gen_tps=float(gen_tps); self.alpha=float(alpha); self.samples=0; self.err=0.5
-    def observe(self,prompt_tokens,gen_tokens,prefill_s,gen_s):
-        if prompt_tokens and prefill_s: self.prefill_tps=(1-self.alpha)*self.prefill_tps+self.alpha*(prompt_tokens/prefill_s)
-        if gen_tokens and gen_s: self.gen_tps=(1-self.alpha)*self.gen_tps+self.alpha*(gen_tokens/gen_s)
-        self.samples+=1
-    def predict(self,prompt_tokens,max_out):
-        base=prompt_tokens/max(self.prefill_tps,0.01)+max_out/max(self.gen_tps,0.01)
-        return base, base*(1.5+min(1.5,self.err))+30.0
+    """EWMA di velocita' con prior dichiarato e evidenza per campione.
+
+    I prior (``SPEEDLEARNER_PRIOR_*``) e l'errore iniziale sono politica
+    dichiarata, NON misure: ``stato()`` lo dice (``sorgente``). Un campione
+    scartato (non finito o <= 0) e' dichiarato col motivo, non sparisce; il
+    valore grezzo accettato e' tenuto senza clamp (anche se assurdo).
+    ``samples`` conta solo le osservazioni con almeno un campione accettato.
+    """
+    def __init__(self, prefill_tps: float = SPEEDLEARNER_PRIOR_PREFILL, gen_tps: float = SPEEDLEARNER_PRIOR_GEN,
+                 alpha: float = SPEEDLEARNER_ALPHA, errore_iniziale: float = SPEEDLEARNER_ERRORE_INIZIALE) -> None:
+        for _nome, _val in (("prefill_tps", prefill_tps), ("gen_tps", gen_tps)):
+            if not _num_finito(_val) or _val <= 0:
+                raise ValueError("%s deve essere un numero finito > 0 (bool rifiutato): %r" % (_nome, _val))
+        if not _num_finito(alpha) or not (0 < alpha <= 1):
+            raise ValueError("alpha deve essere un numero finito in (0,1] (bool rifiutato): %r" % (alpha,))
+        if not _num_finito(errore_iniziale) or errore_iniziale < 0:
+            raise ValueError("errore_iniziale deve essere un numero finito >= 0 (bool rifiutato): %r" % (errore_iniziale,))
+        self.prefill_tps = float(prefill_tps)
+        self.gen_tps = float(gen_tps)
+        self.alpha = float(alpha)
+        self.samples = 0
+        self.err = float(errore_iniziale)
+        self._prior = {"prefill_tps": self.prefill_tps, "gen_tps": self.gen_tps}
+
+    def _campione(self, tokens: Any, secondi: Any) -> Tuple[Optional[float], bool, Optional[str]]:
+        if tokens is None or secondi is None:
+            return None, False, "dati assenti"
+        if not _num_finito(tokens) or not _num_finito(secondi):
+            return None, False, "dati non finiti (bool rifiutato)"
+        if tokens <= 0 or secondi <= 0:
+            return None, False, "token o durata <= 0"
+        return tokens / secondi, True, None
+
+    def observe(self, prompt_tokens: Any, gen_tokens: Any, prefill_s: Any, gen_s: Any) -> Dict[str, Any]:
+        """Aggiorna l'EWMA e ritorna l'evidenza {prefill, gen, samples}.
+
+        ``samples`` cresce solo se almeno un campione e' accettato (prima
+        contava anche le osservazioni vuote: cambio dichiarato, punto07o).
+        """
+        ev: Dict[str, Any] = {}
+        accettato = False
+        for _lato, _tok, _s in (("prefill", prompt_tokens, prefill_s), ("gen", gen_tokens, gen_s)):
+            campione, ok, motivo = self._campione(_tok, _s)
+            if ok:
+                attuale = self.prefill_tps if _lato == "prefill" else self.gen_tps
+                nuovo = (1 - self.alpha) * attuale + self.alpha * campione
+                if _lato == "prefill":
+                    self.prefill_tps = nuovo
+                else:
+                    self.gen_tps = nuovo
+                accettato = True
+            ev[_lato] = {"campione": campione, "accettato": ok, "motivo": motivo}
+        if accettato:
+            self.samples += 1
+        ev["samples"] = self.samples
+        return ev
+
+    def stato(self) -> Dict[str, Any]:
+        return {"prefill_tps": self.prefill_tps, "gen_tps": self.gen_tps, "alpha": self.alpha,
+                "samples": self.samples, "err": self.err,
+                "sorgente": "misurato" if self.samples > 0 else "prior_dichiarato",
+                "prior": dict(self._prior)}
+
+    def predict(self, prompt_tokens: float, max_out: float) -> Tuple[float, float]:
+        d = self.predict_dettagliato(prompt_tokens, max_out)
+        return d["base_s"], d["timeout_s"]
+
+    def predict_dettagliato(self, prompt_tokens: float, max_out: float) -> Dict[str, Any]:
+        """Numeri identici a ``predict``; margine e pavimento sono politica dichiarata."""
+        base = prompt_tokens / max(self.prefill_tps, SPEEDLEARNER_TPS_MIN) + max_out / max(self.gen_tps, SPEEDLEARNER_TPS_MIN)
+        margine_err = min(SPEEDLEARNER_MARGINE_ERR_MAX, self.err)
+        timeout_s = base * (SPEEDLEARNER_MARGINE_BASE + margine_err) + SPEEDLEARNER_MARGINE_S
+        return {"base_s": base, "timeout_s": timeout_s,
+                "margine": {"base": SPEEDLEARNER_MARGINE_BASE, "err": self.err,
+                            "err_max": SPEEDLEARNER_MARGINE_ERR_MAX, "margine_err": margine_err,
+                            "s": SPEEDLEARNER_MARGINE_S},
+                "tps_min": SPEEDLEARNER_TPS_MIN,
+                "politica": "predict_dichiarato_non_misura"}
 
 def calcola_spazio_rimasto(prompt_base: str, base_url: str = DEFAULT_BASE_URL, margine_sicurezza: float = 0.85,
                            token_counter: Optional[Any] = None, kind: str = "text", *,
-                           n_ctx: Optional[int] = None, riserva_risposta: int = 400,
-                           tps: Optional[float] = None) -> Dict[str, Any]:
-    """Tokens per chunk that fit next to ``prompt_base`` in the model context."""
+                           n_ctx: Optional[int] = None, riserva_risposta: Optional[int] = None,
+                           tps: Optional[float] = None,
+                           overhead_messaggio: Optional[float] = None) -> Dict[str, Any]:
+    """Tokens per chunk that fit next to ``prompt_base`` in the USABLE window.
+
+    Honest budget (punto 4): ``spazio = finestra_utile - prompt_base - riserva - overhead``.
+    Every addend carries its provenance (misurato / dichiarato / assente) in ``addendi``;
+    a missing addend is declared, never silently replaced by 400 / 0.85 / 200. There is
+    no cap 6000, no ``n_ctx // 8``, no floor 300/200: on a big window the piece grows with
+    the window, on a small one the space is small, even <= 0, with ``fattibile`` False.
+
+    ``finestra_utile`` is the measured cognitive window when one is stored for this
+    model/n_ctx (or forced via ``BOCCONCINI_COGNITIVE_LIMIT``), else the declared n_ctx
+    (``n_ctx_sorgente``: user / server / unknown). n_ctx sconosciuto e nessuna finestra
+    cognitiva (punto07f): fattibile False con motivo "n_ctx sconosciuto", mai un numero
+    inventato; una finestra cognitiva misurata/forzata resta valida anche senza n_ctx.
+    ``riserva_risposta`` is the answer
+    reserve declared by the caller; when omitted it is ASSENTE (nothing reserved, not a
+    silent 400). ``overhead_messaggio`` is the total template overhead declared by the
+    caller; when omitted it falls back to the learned per-message cost for the one chunk
+    message, else ASSENTE. ``margine_sicurezza`` is accepted for signature compatibility
+    but no longer silently shrinks the window.
+    """
     info = get_model_info(base_url, n_ctx=n_ctx)
-    n = info["n_ctx"]
+    n: Optional[int] = info["n_ctx"]
+
+    # -- prompt base: exact count when a tokenizer answers, else pessimistic estimate --
     base_tok: Optional[int] = None
     exact = getattr(token_counter, "try_count", None)
     if exact is not None:
@@ -1069,37 +1929,141 @@ def calcola_spazio_rimasto(prompt_base: str, base_url: str = DEFAULT_BASE_URL, m
             base_tok = exact(prompt_base)
         except Exception:
             base_tok = None
-    if base_tok is None:
+    if base_tok is not None:
+        base_sorgente = "misurato"
+    else:
         base_tok = _count(prompt_base, kind, token_counter)
-    raw = int(n * margine_sicurezza) - base_tok - riserva_risposta
-    ok = raw >= 200
-    if not ok:
-        log.warning("prompt_base (%d tokens) leaves almost no room in n_ctx=%d", base_tok, n)
-    cap = max(300, min(6000, n // 8))
-    space = min(max(200, raw), cap)
-    return {"spazio_per_pezzo": space, "n_ctx": n, "type": info["type"], "model": info["model"],
+        base_sorgente = "stimato"
+
+    # -- usable window: measured cognitive window if known, else the declared n_ctx --
+    hw_key = "%s|%s" % (_root_url(base_url).lower(), info["model"] or "-")
+    cog: Optional[int] = None
+    cog_sorgente = "assente"
+    forced = _env_int("BOCCONCINI_COGNITIVE_LIMIT")
+    if forced > 0:
+        cog, cog_sorgente = forced, "forzato"
+    else:
+        try:
+            p = _profile_path()
+            cp = p.with_name("cognitive_limit.json") if p is not None else None
+            if cp is not None and cp.exists():
+                data = json.loads(cp.read_text(encoding="utf-8", errors="replace"))
+                entries = data.get("entries") if isinstance(data, dict) else None
+                e = entries.get(hw_key) if isinstance(entries, dict) else None
+                if isinstance(e, dict) and (n is None or int(e.get("n_ctx") or 0) == n):
+                    v = e.get("limit")
+                    if isinstance(v, (int, float)) and v > 0:
+                        cog, cog_sorgente = int(v), "misurato"
+        except (ValueError, OSError, TypeError):
+            cog = None
+    if cog is not None:
+        finestra, finestra_sorgente = int(cog), "cognitiva"
+    elif n is not None:
+        finestra, finestra_sorgente = n, "n_ctx"
+    else:
+        finestra, finestra_sorgente = None, "assente"
+
+    # -- answer reserve: declared by the caller, else absent (never a silent 400) --
+    if riserva_risposta is not None:
+        riserva_val, riserva_sorgente = max(0, int(riserva_risposta)), "dichiarato"
+    else:
+        riserva_val, riserva_sorgente = 0, "assente"
+
+    # -- message overhead: declared total, else learned per-message cost, else absent --
+    if overhead_messaggio is not None:
+        overhead_val, overhead_sorgente = max(0.0, float(overhead_messaggio)), "dichiarato"
+    else:
+        ovh = (profile_get(hw_key) or {}).get("msg_overhead")
+        if isinstance(ovh, (int, float)) and ovh > 0:
+            overhead_val, overhead_sorgente = float(ovh), "misurato"
+        else:
+            overhead_val, overhead_sorgente = 0.0, "assente"
+
+    if finestra is None:
+        # n_ctx sconosciuto e nessuna finestra cognitiva: non fattibile
+        # dichiarato, coi numeri disponibili (punto07f). Mai int(None).
+        spazio = 0
+        fattibile = False
+    else:
+        spazio = int(finestra - base_tok - riserva_val - overhead_val)
+        fattibile = spazio > 0
+    addendi = {
+        "finestra_utile": {"valore": finestra, "sorgente": finestra_sorgente},
+        "prompt_base": {"valore": base_tok, "sorgente": base_sorgente},
+        "riserva_risposta": {"valore": riserva_val, "sorgente": riserva_sorgente},
+        "overhead_messaggio": {"valore": overhead_val, "sorgente": overhead_sorgente},
+    }
+    addendi_assenti = [k for k, v in addendi.items() if v["sorgente"] == "assente"]
+    motivo = ""
+    if not fattibile:
+        if finestra is None:
+            motivo = ("n_ctx sconosciuto e nessuna finestra cognitiva misurata/forzata: "
+                      "budget non calcolabile; prompt_base=%d (%s), riserva=%d (%s), "
+                      "overhead=%g (%s); passa n_ctx=... o calibra la finestra"
+                      % (base_tok, base_sorgente, riserva_val, riserva_sorgente,
+                         overhead_val, overhead_sorgente))
+        else:
+            motivo = ("spazio reale insufficiente: finestra=%d (%s) - prompt_base=%d (%s) "
+                      "- riserva=%d (%s) - overhead=%g (%s) = %d"
+                      % (finestra, finestra_sorgente, base_tok, base_sorgente,
+                         riserva_val, riserva_sorgente, overhead_val, overhead_sorgente, spazio))
+        log.warning("calcola_spazio_rimasto: non fattibile (%s)", motivo)
+    elif addendi_assenti:
+        log.info("calcola_spazio_rimasto: addendi assenti %s: spazio=%d e' una stima senza di essi",
+                 addendi_assenti, spazio)
+    return {"spazio_per_pezzo": spazio, "n_ctx": n, "type": info["type"], "model": info["model"],
             "prompt_base_tokens": base_tok, "base_url": info["base_url"], "detected": info["detected"],
-            "da_fallback": not info["detected"], "ok": ok, "prompt_budget": space,
-            "budget_vincolante": "spazio_n_ctx",
-            "consiglio": "%s context (%d): %d tokens per chunk" % (info["type"], n, space)}
+            "da_fallback": not info["detected"], "ok": fattibile, "prompt_budget": spazio,
+            "budget_vincolante": "finestra_cognitiva" if cog is not None else "spazio_n_ctx",
+            "consiglio": ("%s context (%s): %d tokens per chunk" % (info["type"], n, spazio))
+            if fattibile else ("non fattibile: %s" % motivo),
+            # -- new honest-budget fields (additive, nothing removed) --
+            "fattibile": fattibile, "motivo": motivo,
+            "finestra_utile": finestra, "finestra_sorgente": finestra_sorgente,
+            "n_ctx_sorgente": info.get("source", "unknown"),
+            "cognitive_limit": cog, "cognitive_sorgente": cog_sorgente,
+            "addendi": addendi, "addendi_assenti": addendi_assenti}
 
 
 # ----------------------------------------------------------------------------
 # Exact token counting (optional, never used inside loops)
 # ----------------------------------------------------------------------------
 class LlamaServerTokenizer:
-    """Exact counts from llama.cpp /tokenize or KoboldCpp /api/extra/tokencount."""
+    """Exact counts from llama.cpp /tokenize or KoboldCpp /api/extra/tokencount.
+
+    timeout/retry_after/cache_size sono POLITICA dichiarata (costanti
+    TOKENIZER_*, punto07k), non misure; ``stato()`` espone cache/backend/
+    cooldown correnti.
+    """
     _is_remote = True
     _BACKENDS = (("/tokenize", "content", "tokens"), ("/api/extra/tokencount", "prompt", "value"))
 
-    def __init__(self, base_url: str = DEFAULT_BASE_URL, timeout: float = 1.5,
-                 retry_after: float = 30.0, cache_size: int = 256) -> None:
+    def __init__(self, base_url: str = DEFAULT_BASE_URL, timeout: float = TOKENIZER_TIMEOUT_S,
+                 retry_after: float = TOKENIZER_RETRY_AFTER_S, cache_size: int = TOKENIZER_CACHE_SIZE) -> None:
+        if not _num_finito(timeout) or timeout <= 0:
+            raise ValueError("timeout deve essere un numero finito > 0 (bool non ammesso): %r" % (timeout,))
+        if not _num_finito(retry_after) or retry_after < 0:
+            raise ValueError("retry_after deve essere un numero finito >= 0 (bool non ammesso): %r" % (retry_after,))
+        if isinstance(cache_size, bool) or not isinstance(cache_size, int) or cache_size < 1:
+            raise ValueError("cache_size deve essere un intero >= 1 (bool non ammesso): %r" % (cache_size,))
         self._base = _root_url(base_url)
-        self._timeout, self._retry_after, self._cache_size = timeout, retry_after, cache_size
+        self._timeout, self._retry_after, self._cache_size = float(timeout), float(retry_after), cache_size
         self._cache: "OrderedDict[str, int]" = OrderedDict()
         self._backend: Optional[int] = None
         self._down_until = 0.0
         self._lock = threading.Lock()
+
+    def stato(self) -> Dict[str, Any]:
+        """Stato corrente (punto07k, voce 2.10): ``giu_fino_a_tra_s`` sono i
+        secondi rimanenti di cooldown dopo un fallimento totale (0.0 = pronto
+        a riprovare); ``backend`` e' l'indice del backend che ha risposto
+        (None = mai riuscito)."""
+        with self._lock:
+            return {"cache_elementi": len(self._cache), "cache_size": self._cache_size,
+                    "backend": self._backend,
+                    "giu_fino_a_tra_s": max(0.0, self._down_until - time.monotonic()),
+                    "timeout_s": self._timeout, "retry_after_s": self._retry_after,
+                    "politica": "politica_dichiarata_non_misura"}
 
     def try_count(self, text: str) -> Optional[int]:
         """Exact count, or ``None`` when no backend answers (never an estimate)."""
@@ -1178,49 +2142,159 @@ class _ReentrantSemaphore:
         else:
             self._local.count = count - 1
 
-def _probe_parallelism(base_url: str) -> int:
-    """HTTP probe to /slots to measure server parallel capacity. Returns 1 on failure."""
-    try:
-        import urllib.request, json
-        url = base_url.rstrip("/") + "/slots"
-        req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=2) as r:
-            data = json.loads(r.read())
-            return len(data) if isinstance(data, list) else 1
-    except Exception:
-        return 1
+def _parallel_cache_key(base_url: str, model_id: Optional[str] = None) -> str:
+    """Chiave cache parallelismo: root_url lower + "|" + modello + "_parallel".
 
-def _load_parallel_cache(base_url: str) -> Optional[int]:
-    """Load cached parallel capacity from hardware_profile.json."""
+    _root_url toglie i suffissi /v1, /chat/completions, /api/chat: la chiave
+    non dipende dal path usato dal chiamante. Il modello ignoto e' "-".
+    """
+    return "%s|%s_parallel" % (_root_url(base_url).lower(), model_id or "-")
+
+
+def _probe_parallelism_dettagliato(base_url: str, timeout_s: float = PARALLEL_PROBE_TIMEOUT_S) -> Dict[str, Any]:
+    """Probe GET /slots con esito dichiarato: misurato o fallback, mai un 1 silenzioso.
+
+    Ritorna {capacita, sorgente, timestamp, slots, errore, motivo, timeout_s}.
+    Lista vuota: slots=0 grezzo conservato, capacita=1 strutturale (sorgente
+    fallback, motivo lista_vuota). Non-lista o eccezione: fallback 1 con
+    errore tipo+messaggio breve.
+    """
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
+        raise ValueError("timeout_s deve essere un numero > 0, ricevuto %r" % (timeout_s,))
+    out: Dict[str, Any] = {"capacita": 1, "sorgente": "fallback", "timestamp": time.time(),
+                           "slots": None, "errore": None, "motivo": None, "timeout_s": float(timeout_s)}
+    url = _root_url(base_url) + "/slots"
     try:
-        from pathlib import Path
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_s) as r:
+            data = json.loads(r.read())
+    except Exception as exc:
+        out["errore"] = "%s: %s" % (type(exc).__name__, str(exc)[:ERRORE_PROBE_CHARS])
+        out["motivo"] = "probe_fallita"
+        return out
+    if not isinstance(data, list):
+        out["errore"] = "risposta /slots non-lista: %s" % type(data).__name__
+        out["motivo"] = "risposta_non_lista"
+        return out
+    out["slots"] = len(data)
+    if not data:
+        out["errore"] = "lista /slots vuota: capacita 1 strutturale, non misurata"
+        out["motivo"] = "lista_vuota"
+        return out
+    out["capacita"] = len(data)
+    out["sorgente"] = "misurato"
+    return out
+
+
+def _probe_parallelism(base_url: str) -> int:
+    """Compat: capacita' della probe dettagliata (1 dichiarato su errore)."""
+    return _probe_parallelism_dettagliato(base_url)["capacita"]
+
+
+def _load_parallel_cache_dettagliato(base_url: str, model_id: Optional[str] = None,
+                                     ttl_s: Optional[float] = None,
+                                     fallback_ttl_s: Optional[float] = None,
+                                     now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """Entry cache + {eta_s, ttl_s, scaduta, valida, motivo}; None se assente/illeggibile.
+
+    TTL per sorgente: misurato -> ttl_s (default PARALLEL_CACHE_TTL_S),
+    fallback -> fallback_ttl_s (default PARALLEL_FALLBACK_TTL_S). 0 = sempre
+    scaduta (scelta esplicita); negativi/non numerici/bool -> ValueError.
+    Legacy (intero nudo, senza timestamp/sorgente) mai fidata: valida=False,
+    scaduta=True, motivo legacy_senza_timestamp -> forza re-probe.
+    """
+    def _ttl(name: str, value: Optional[float], default: float) -> float:
+        if value is None:
+            return default
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            raise ValueError("%s deve essere un numero >= 0, ricevuto %r" % (name, value))
+        return float(value)
+
+    ttl = _ttl("ttl_s", ttl_s, PARALLEL_CACHE_TTL_S)
+    fb_ttl = _ttl("fallback_ttl_s", fallback_ttl_s, PARALLEL_FALLBACK_TTL_S)
+    if now is None:
+        now = time.time()
+    elif isinstance(now, bool) or not isinstance(now, (int, float)):
+        raise ValueError("now deve essere un numero, ricevuto %r" % (now,))
+    try:
         cache_file = Path.home() / ".cache" / "bocconcini" / "parallel_cache.json"
-        if cache_file.exists():
-            import json
-            data = json.loads(cache_file.read_text())
-            key = base_url.rstrip("/").lower()
-            return data.get(key + "_parallel")
+        data = json.loads(cache_file.read_text())
+        entry = data.get(_parallel_cache_key(base_url, model_id))
     except Exception:
-        pass
+        return None
+    if entry is None:
+        return None
+    legacy = not isinstance(entry, dict)
+    d: Dict[str, Any] = dict(entry) if not legacy else {
+        "capacita": entry, "sorgente": None, "timestamp": None, "slots": None, "errore": None}
+    cap, sorg, ts = d.get("capacita"), d.get("sorgente"), d.get("timestamp")
+    ttl_usato = ttl if sorg == "misurato" else fb_ttl
+    valida, scaduta, motivo, eta = True, False, None, None
+    if legacy:
+        valida, scaduta, motivo = False, True, "legacy_senza_timestamp"
+    elif isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+        valida, motivo = False, "capacita_non_valida"
+    elif sorg not in ("misurato", "fallback"):
+        valida, motivo = False, "sorgente_non_valida"
+    elif isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        valida, motivo = False, "timestamp_mancante"
+    else:
+        eta = float(now) - ts
+        if eta < 0:
+            valida, motivo = False, "timestamp_futuro"
+        elif ttl_usato == 0 or eta > ttl_usato:
+            valida, scaduta, motivo = False, True, "scaduta"
+    d.update({"eta_s": eta, "ttl_s": ttl_usato, "scaduta": scaduta, "valida": valida, "motivo": motivo})
+    return d
+
+
+def _load_parallel_cache(base_url: str, model_id: Optional[str] = None) -> Optional[int]:
+    """Compat: capacita' SOLO se l'entry e' valida e non scaduta, altrimenti None (re-probe)."""
+    d = _load_parallel_cache_dettagliato(base_url, model_id=model_id)
+    if d is not None and d["valida"] and not d["scaduta"]:
+        return d["capacita"]
     return None
 
-def _save_parallel_cache(base_url: str, capacity: int) -> None:
-    """Save parallel capacity to parallel_cache.json."""
+
+def _save_parallel_cache(base_url: str, dettaglio: Dict[str, Any], model_id: Optional[str] = None) -> bool:
+    """Salva il dettaglio (capacita/sorgente/timestamp/slots/errore) con scrittura atomica.
+
+    Ritorna False (e non salva) se capacita non e' int>=1 (bool rifiutato) o
+    sorgente non e' misurato/fallback, o se la scrittura fallisce. Un intero
+    nudo senza sorgente e' un ValueError: nessun salvataggio silenzioso.
+    """
+    if not isinstance(dettaglio, dict):
+        raise ValueError("_save_parallel_cache: serve il dict dettagliato "
+                         "(capacita/sorgente/timestamp), non un intero nudo senza sorgente; "
+                         "ricevuto %r" % (dettaglio,))
+    cap, sorg = dettaglio.get("capacita"), dettaglio.get("sorgente")
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+        log.debug("parallel cache non salvata: capacita non valida %r", cap)
+        return False
+    if sorg not in ("misurato", "fallback"):
+        log.debug("parallel cache non salvata: sorgente non valida %r", sorg)
+        return False
+    ts = dettaglio.get("timestamp")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        ts = time.time()
+    record = {"capacita": cap, "sorgente": sorg, "timestamp": float(ts),
+              "slots": dettaglio.get("slots"), "errore": dettaglio.get("errore"),
+              "base_url": _root_url(base_url), "model_id": model_id}
     try:
-        from pathlib import Path
-        import json, os, threading
         cache_file = Path.home() / ".cache" / "bocconcini" / "parallel_cache.json"
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         data = json.loads(cache_file.read_text()) if cache_file.exists() else {}
-        key = base_url.rstrip("/").lower()
-        data[key + "_parallel"] = capacity
+        data[_parallel_cache_key(base_url, model_id)] = record
         tmp = cache_file.with_name(cache_file.name + ".tmp.%d.%d" % (os.getpid(), threading.get_ident()))
         tmp.write_text(json.dumps(data, indent=2))
         os.replace(str(tmp), str(cache_file))
-    except Exception:
-        pass
+        return True
+    except Exception as exc:
+        log.debug("parallel cache: scrittura fallita: %s", exc)
+        return False
 
 _GATES: Dict[str, _ReentrantSemaphore] = {}
+_GATE_CAPACITY: Dict[str, int] = {}
 _GATE_DEPTH: Dict[str, int] = {}
 _GATE_MUTEX = threading.Lock()
 _BUSY_SINCE: Dict[str, float] = {}
@@ -1263,8 +2337,10 @@ def busy_state(base_url: Optional[str] = None) -> Dict[str, Any]:
         else:
             key, since = "", None
     if since is None:
-        return {"busy": False, "server": key, "elapsed": 0.0, "since": 0.0}
-    return {"busy": True, "server": key, "elapsed": round(time.time() - since, 1), "since": since}
+        return {"busy": False, "server": key, "elapsed": 0.0, "since": 0.0,
+                "parallel_capacity": _GATE_CAPACITY.get(key)}
+    return {"busy": True, "server": key, "elapsed": round(time.time() - since, 1), "since": since,
+            "parallel_capacity": _GATE_CAPACITY.get(key)}
 
 
 def libreria_occupata(base_url: Optional[str] = None) -> bool:
@@ -1275,20 +2351,41 @@ def libreria_occupata(base_url: Optional[str] = None) -> bool:
 
 
 @contextmanager
-def lavoro_atomico(base_url: str = "", blocca_altri: bool = True, timeout_attesa: Optional[float] = None):
-    """Serialise work on one server (a phone serves one request at a time). Re-entrant."""
+def lavoro_atomico(base_url: str = "", blocca_altri: bool = True, timeout_attesa: Optional[float] = None,
+                   model_id: Optional[str] = None, parallel_ttl_s: Optional[float] = None,
+                   parallel_fallback_ttl_s: Optional[float] = None):
+    """Serialise work on one server (a phone serves one request at a time). Re-entrant.
+
+    Capacita' dalla cache parallelismo per root_url+modello: una misura /slots
+    vale parallel_ttl_s (default PARALLEL_CACHE_TTL_S=3600s); un fallback 1
+    (server morto, /slots 501, lista vuota) e' dichiarato con sorgente/timestamp
+    e si riprova dopo parallel_fallback_ttl_s (default 60s), non resta per
+    sempre. Entry legacy/scadute/invalide forzano re-probe. Il gate vivo NON
+    si ridimensiona a caldo: se la capacita' nota cambia, resta il semaforo
+    esistente (log.debug con entrambi i valori); _GATE_CAPACITY registra la
+    capacita' effettiva alla creazione.
+    """
     if not blocca_altri:
         yield
         return
     key = _lock_key(base_url)
     with _GATE_MUTEX:
-        cached = _load_parallel_cache(base_url)
-    if cached is None:
-        cached = _probe_parallelism(base_url)
+        det = _load_parallel_cache_dettagliato(base_url, model_id=model_id,
+                                               ttl_s=parallel_ttl_s, fallback_ttl_s=parallel_fallback_ttl_s)
+    if det is None or not det["valida"] or det["scaduta"]:
+        det = _probe_parallelism_dettagliato(base_url)
         with _GATE_MUTEX:
-            _save_parallel_cache(base_url, cached)
+            _save_parallel_cache(base_url, det, model_id=model_id)
+    capacita = det["capacita"]
     with _GATE_MUTEX:
-        lk = _GATES.setdefault(key, _ReentrantSemaphore(cached))
+        lk = _GATES.get(key)
+        if lk is None:
+            lk = _ReentrantSemaphore(capacita)
+            _GATES[key] = lk
+            _GATE_CAPACITY[key] = capacita
+        elif _GATE_CAPACITY.get(key) != capacita:
+            log.debug("gate %s: capacita' nota %s, gate vivo resta %s (nessun resize a caldo)",
+                      key, capacita, _GATE_CAPACITY.get(key))
     if not lk.acquire(timeout=None if timeout_attesa is None else float(timeout_attesa)):
         raise ModelError("another job is still running on %s" % key, kind="busy")
     with _GATE_MUTEX:
@@ -1513,7 +2610,7 @@ def _extract_parts(obj: Any) -> Dict[str, Any]:
     return p
 class _Turn:
     __slots__ = ("text", "think", "calls", "finish", "events", "first", "last", "tokens",
-                 "timings", "chars", "thinkchars", "completed")
+                 "timings", "chars", "thinkchars", "completed", "think_dropped", "output_capped")
 
     def __init__(self) -> None:
         self.text: List[str] = []
@@ -1528,6 +2625,8 @@ class _Turn:
         self.chars = 0
         self.thinkchars = 0
         self.completed = False
+        self.think_dropped = 0
+        self.output_capped = False
 
 
 class _HTTPFail(Exception):
@@ -1670,14 +2769,24 @@ def _trim_tail(text: str, max_trim: int) -> str:
     return text[:cut] if cut > 0 else text
 
 
-def _stitch(prev: str, new: str) -> str:
-    """Remove from ``new`` any beginning that repeats the end of ``prev``."""
+def _stitch(prev: str, new: str, min_overlap_chars: Optional[int] = None) -> str:
+    """Remove from ``new`` any beginning that repeats the end of ``prev``.
+
+    ``min_overlap_chars`` e' POLITICA dichiarata (default
+    STITCH_MIN_OVERLAP_CHARS=8), non misura: un overlap trovato piu' corto
+    del minimo NON viene dedupato (invariante anti-falso-positivo).
+    Comportamento default identico allo storico. Intero >= 1, bool
+    rifiutato (ValueError)."""
+    if min_overlap_chars is None:
+        min_overlap_chars = STITCH_MIN_OVERLAP_CHARS
+    if isinstance(min_overlap_chars, bool) or not isinstance(min_overlap_chars, int) or min_overlap_chars < 1:
+        raise ValueError("min_overlap_chars deve essere un intero >= 1 (bool non ammesso): %r" % (min_overlap_chars,))
     if not new:
         return ""
     # The overlap cannot exceed either side, and the loop already bounds
     # itself by min(len(tail), len(new)): a second window was arbitrary.
     tail = prev
-    for k in range(min(len(tail), len(new)), 7, -1):
+    for k in range(min(len(tail), len(new)), min_overlap_chars - 1, -1):
         if tail.endswith(new[:k]):
             return new[k:]
     return new
@@ -1708,8 +2817,45 @@ class _Holdback:
             self.emit(out)
 
 
-def _words(question: str) -> List[str]:
-    return list(dict.fromkeys(re.findall(r"\w{4,}", (question or "").lower())))[:24]
+def _words_dettagliato(question: str, max_termini: Optional[int] = None,
+                       min_chars: Optional[int] = None) -> Dict[str, Any]:
+    """Termini unici minuscoli della domanda, con scarti dichiarati (punto07j, voce 2.11).
+
+    ``max_termini`` default None = NESSUN taglio: il [:24] silenzioso storico
+    e' abolito (una domanda con 30 termini unici li tiene tutti e 30). Un
+    ``max_termini`` esplicito taglia, ma lo dichiara in ``scartati_taglio``.
+    ``min_chars`` e' POLITICA dichiarata (default WORDS_MIN_CHARS=4), non
+    misura: i termini unici piu' corti sono elencati in ``scartati_corti``
+    (es. "RAM"/"PSI" sono 3 char: per tenerli serve min_chars<=3).
+    ``termini_totali`` = unici che passano min_chars, prima del taglio.
+    Ordine/dedup/minuscolo come lo storico. Validazioni ValueError (bool
+    rifiutato): min_chars >= 1, max_termini >= 1 o None.
+    """
+    if min_chars is None:
+        min_chars = WORDS_MIN_CHARS
+    if isinstance(min_chars, bool) or not isinstance(min_chars, int) or min_chars < 1:
+        raise ValueError("min_chars deve essere un intero >= 1 (bool non ammesso): %r" % (min_chars,))
+    if max_termini is not None and (isinstance(max_termini, bool) or not isinstance(max_termini, int) or max_termini < 1):
+        raise ValueError("max_termini deve essere None (nessun taglio) o un intero >= 1 (bool non ammesso): %r" % (max_termini,))
+    unici = list(dict.fromkeys(re.findall(r"\w+", (question or "").lower())))
+    termini = [w for w in unici if len(w) >= min_chars]
+    corti = [w for w in unici if len(w) < min_chars]
+    tenuti = termini if max_termini is None else termini[:max_termini]
+    return {"termini": tenuti,
+            "termini_totali": len(termini),
+            "scartati_taglio": len(termini) - len(tenuti),
+            "scartati_corti": corti,
+            "min_chars": min_chars,
+            "max_termini": max_termini}
+
+
+def _words(question: str, max_termini: Optional[int] = None,
+           min_chars: Optional[int] = None) -> List[str]:
+    """Compat: ritorna i termini di _words_dettagliato. Unico cambio
+    comportamentale voluto (punto07j): default SENZA taglio, il [:24]
+    silenzioso storico e' abolito; il taglio avviene solo con max_termini
+    esplicito ed e' dichiarato in scartati_taglio del dettagliato."""
+    return _words_dettagliato(question, max_termini, min_chars)["termini"]
 
 
 def _dedup_sentences(s: str) -> str:
@@ -1786,12 +2932,12 @@ def _args_valid(calls: List[Dict[str, Any]]) -> bool:
 @dataclass
 class _Call:
     msgs: List[Dict[str, Any]]
-    temperature: float = 0.7
+    temperature: float = TEMPERATURA_CHAT   # politica di qualita' dichiarata (punto07p), non misura
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Any = None
     max_tokens: Optional[int] = None
-    max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
-    max_turns: int = DEFAULT_MAX_TURNS
+    max_total_tokens: Optional[int] = DEFAULT_MAX_TOTAL_TOKENS   # None = nessun cap (scelta esplicita)
+    max_turns: Optional[int] = DEFAULT_MAX_TURNS                 # None = nessun cap (scelta esplicita)
     thinking: Optional[bool] = None
     strip: bool = True
     extra: Optional[Dict[str, Any]] = None
@@ -1871,14 +3017,17 @@ class LlamaCppClient:
     ``timeout=None``: adaptive upper bound; ``timeout<=0`` or ``modalita_tartaruga``: no total deadline.
     ``target_seconds``: optional wish for how long ONE turn may take; long answers are then
     finished with continuation turns instead of one endless generation.
+    ``allow_insecure_http_api_key=True``: opt-in esplicito al trasporto non cifrato
+    (privato != sicuro); senza, la chiave su http non-loopback e' rifiutata.
     """
     flavor = "llama"
-    watchdog_interval = 15.0
-    idle_limit = 60.0
-    max_failures = 3
+    # POLITICA dichiarata dell'host (non misura), punto07o: valori storici invariati.
+    watchdog_interval = WATCHDOG_INTERVALLO_S
+    idle_limit = WATCHDOG_IDLE_S
+    max_failures = WATCHDOG_MAX_FAILURES
     connect_timeout = 10.0
     max_output_chars = MAX_OUTPUT_CHARS
-    reduce_llm_max_pieces = 12
+    reduce_llm_max_pieces = None   # compatibilita': nessun cap universale; tetto = budget tempo o max_pezzi esplicito
     action_hint = ("If the task requires an action, perform it now by calling the available tool. "
                    "Do not only describe or plan it.")
     act_nudge = ("You explained what to do but did not do it. Do not explain again. Perform the action "
@@ -1895,12 +3044,167 @@ class LlamaCppClient:
                  idle_limit: Optional[float] = None, modalita_tartaruga: bool = False,
                  tokenizer: Optional[Any] = None, verify_tls: bool = True, auto_reduce_mode: str = "auto",
                  cognitive_limit: Optional[int] = None, spill: bool = False,
-                 probe_all_steps: bool = False, **_ignored: Any) -> None:
+                 probe_all_steps: bool = False, ctx_margin: float = CTX_MARGIN,
+                 max_output_chars: Optional[int] = MAX_OUTPUT_CHARS,
+                 max_reasoning_chars: Optional[int] = MAX_REASONING_CHARS,
+                 overhead_messaggio_fallback: Optional[float] = None,
+                 troncamento_vicinanza: Optional[float] = None,
+                 troncamento_soglia_esatta: Optional[float] = None,
+                 troncamento_soglia_stimata: Optional[float] = None,
+                 scala_cognitiva_passi: Optional[Iterable[int]] = None,
+                 probe_generazione: Optional[int] = None,
+                 probe_trasporto_tentativi: Optional[int] = None,
+                 probe_trasporto_backoff_s: Optional[float] = None,
+                 spill_chars: Optional[int] = None,
+                 estrazione_margine_token: Optional[int] = None,
+                 riduzione_max_pezzi: Optional[int] = None,
+                 riduzione_budget_tempo_s: Optional[float] = None,
+                 riduzione_per_min_token: Optional[int] = None,
+                 allow_insecure_http_api_key: bool = False,
+                 **_ignored: Any) -> None:
         self.base_url = _check_base_url(base_url)
+        if not (0 < ctx_margin <= 1):
+            raise ValueError("ctx_margin deve essere in (0,1]: %r" % (ctx_margin,))
+        self.ctx_margin = float(ctx_margin)
+        # POLITICA dichiarata (punto07p 4.12): None = env BOCCONCINI_SPILL_CHARS
+        # come oggi, 0 = off esplicito (vince sull'env), > 0 = soglia in caratteri.
+        if spill_chars is not None and (not isinstance(spill_chars, int)
+                                        or isinstance(spill_chars, bool) or spill_chars < 0):
+            raise ValueError("spill_chars deve essere None (env), 0 (off esplicito) o un intero > 0 "
+                             "(bool rifiutato): %r" % (spill_chars,))
+        # POLITICA dichiarata dell'host (protezione memoria/tempo), non misura:
+        # None = nessun cap, scelta esplicita del chiamante (punto07h).
+        for _nome, _val in (("max_output_chars", max_output_chars),
+                            ("max_reasoning_chars", max_reasoning_chars)):
+            if _val is not None and (not isinstance(_val, int) or isinstance(_val, bool) or _val <= 0):
+                raise ValueError("%s deve essere None (nessun cap) o un intero > 0: %r" % (_nome, _val))
+        self.max_output_chars = max_output_chars
+        self.max_reasoning_chars = max_reasoning_chars
+        # POLITICA dichiarata (non misura), punto07m: None = costanti storiche.
+        # Numeri finiti, bool rifiutato; fallback >= 0, frazioni in (0,1].
+        for _nome, _val, _default in (
+                ("overhead_messaggio_fallback", overhead_messaggio_fallback, OVERHEAD_MESSAGGIO_FALLBACK),
+                ("troncamento_vicinanza", troncamento_vicinanza, TRONCAMENTO_VICINANZA),
+                ("troncamento_soglia_esatta", troncamento_soglia_esatta, TRONCAMENTO_SOGLIA_ESATTA),
+                ("troncamento_soglia_stimata", troncamento_soglia_stimata, TRONCAMENTO_SOGLIA_STIMATA)):
+            _v = _default if _val is None else _val
+            if not _num_finito(_v):
+                raise ValueError("%s deve essere un numero finito (bool rifiutato): %r" % (_nome, _val))
+            if _nome == "overhead_messaggio_fallback":
+                if _v < 0:
+                    raise ValueError("overhead_messaggio_fallback deve essere >= 0: %r" % (_val,))
+            elif not (0 < _v <= 1):
+                raise ValueError("%s deve essere una frazione in (0,1]: %r" % (_nome, _val))
+        self.overhead_messaggio_fallback = float(OVERHEAD_MESSAGGIO_FALLBACK if overhead_messaggio_fallback is None
+                                                 else overhead_messaggio_fallback)
+        self.troncamento_vicinanza = float(TRONCAMENTO_VICINANZA if troncamento_vicinanza is None
+                                           else troncamento_vicinanza)
+        self.troncamento_soglia_esatta = float(TRONCAMENTO_SOGLIA_ESATTA if troncamento_soglia_esatta is None
+                                               else troncamento_soglia_esatta)
+        self.troncamento_soglia_stimata = float(TRONCAMENTO_SOGLIA_STIMATA if troncamento_soglia_stimata is None
+                                                else troncamento_soglia_stimata)
+        # POLITICA di misura dichiarata (non misura del modello), punto07n:
+        # None = costanti storiche; bool rifiutato ovunque.
+        if scala_cognitiva_passi is None:
+            self.scala_cognitiva_passi = SCALA_COGNITIVA_PASSI
+            self._scala_passi_sorgente = "default"
+        else:
+            try:
+                passi = tuple(scala_cognitiva_passi)
+                if not passi:
+                    raise ValueError("scala_cognitiva_passi vuoto: una scala senza passi non misura niente; passa None per la scala dichiarata")
+            except TypeError:
+                raise ValueError("scala_cognitiva_passi deve essere un iterabile di interi > 0 "
+                                 "strettamente crescenti: %r" % (scala_cognitiva_passi,)) from None
+            for _i, _t in enumerate(passi):
+                if not isinstance(_t, int) or isinstance(_t, bool) or _t <= 0:
+                    raise ValueError("scala_cognitiva_passi: ogni passo deve essere un intero > 0 "
+                                     "(bool rifiutato): %r" % (_t,))
+                if _i and _t <= passi[_i - 1]:
+                    raise ValueError("scala_cognitiva_passi deve essere strettamente crescente: "
+                                     "%r dopo %r" % (_t, passi[_i - 1]))
+            self.scala_cognitiva_passi = passi
+            self._scala_passi_sorgente = "chiamante"
+        if probe_generazione is None:
+            self.probe_generazione = PROBE_COGNITIVA_GENERAZIONE
+        elif not isinstance(probe_generazione, int) or isinstance(probe_generazione, bool) or probe_generazione <= 0:
+            raise ValueError("probe_generazione deve essere un intero > 0 (bool rifiutato): %r" % (probe_generazione,))
+        else:
+            self.probe_generazione = probe_generazione
+        if probe_trasporto_tentativi is None:
+            self.probe_trasporto_tentativi = PROBE_TRASPORTO_TENTATIVI
+        elif (not isinstance(probe_trasporto_tentativi, int) or isinstance(probe_trasporto_tentativi, bool)
+              or probe_trasporto_tentativi < 1):
+            raise ValueError("probe_trasporto_tentativi deve essere un intero >= 1 (bool rifiutato): %r"
+                             % (probe_trasporto_tentativi,))
+        else:
+            self.probe_trasporto_tentativi = probe_trasporto_tentativi
+        _backoff = PROBE_TRASPORTO_BACKOFF_S if probe_trasporto_backoff_s is None else probe_trasporto_backoff_s
+        if not _num_finito(_backoff) or _backoff < 0:
+            raise ValueError("probe_trasporto_backoff_s deve essere un numero finito >= 0 (bool rifiutato): %r"
+                             % (probe_trasporto_backoff_s,))
+        self.probe_trasporto_backoff_s = float(_backoff)
+        # POLITICA dichiarata (non misura): None = costante storica
+        # ESTRAZIONE_OUTPUT_MARGINE_TOKEN; int vero >= 0, bool/float/stringa/NaN
+        # rifiutati qui, prima di detect/network.
+        if estrazione_margine_token is None:
+            self.estrazione_margine_token = ESTRAZIONE_OUTPUT_MARGINE_TOKEN
+            self._estrazione_margine_sorgente = "default"
+        elif (not isinstance(estrazione_margine_token, int)
+              or isinstance(estrazione_margine_token, bool) or estrazione_margine_token < 0):
+            raise ValueError("estrazione_margine_token deve essere None (costante storica) o un intero >= 0 "
+                             "(bool rifiutato): %r" % (estrazione_margine_token,))
+        else:
+            self.estrazione_margine_token = estrazione_margine_token
+            self._estrazione_margine_sorgente = "chiamante"
+        # POLITICA dichiarata (non misura): tetto ferro rimosso. max_pezzi
+        # None = nessun cap universale; un max_pezzi esplicito vince sempre.
+        # Budget tempo effettivo: chiamante > target_seconds > costante 600.
+        # Validazione qui, prima di detect/network.
+        if riduzione_max_pezzi is not None and (not isinstance(riduzione_max_pezzi, int)
+                                                or isinstance(riduzione_max_pezzi, bool)
+                                                or riduzione_max_pezzi <= 0):
+            raise ValueError("riduzione_max_pezzi deve essere None (nessun cap) o un intero > 0 "
+                             "(bool rifiutato): %r" % (riduzione_max_pezzi,))
+        self.reduce_llm_max_pieces = riduzione_max_pezzi
+        if riduzione_per_min_token is None:
+            self.riduzione_per_min_token = RIDUZIONE_PER_MIN_TOKEN
+            self._riduzione_per_min_sorgente = "default"
+        elif (not isinstance(riduzione_per_min_token, int)
+              or isinstance(riduzione_per_min_token, bool) or riduzione_per_min_token < 1):
+            raise ValueError("riduzione_per_min_token deve essere None (costante storica) o un intero >= 1 "
+                             "(bool rifiutato): %r" % (riduzione_per_min_token,))
+        else:
+            self.riduzione_per_min_token = riduzione_per_min_token
+            self._riduzione_per_min_sorgente = "chiamante"
+        if riduzione_budget_tempo_s is not None:
+            if not _num_finito(riduzione_budget_tempo_s) or riduzione_budget_tempo_s <= 0:
+                raise ValueError("riduzione_budget_tempo_s deve essere None o un numero finito > 0 "
+                                 "(bool/NaN/inf rifiutati): %r" % (riduzione_budget_tempo_s,))
+            self.riduzione_budget_tempo_s = float(riduzione_budget_tempo_s)
+            self._riduzione_budget_sorgente = "chiamante"
+        elif _num_finito(target_seconds) and target_seconds > 0:
+            self.riduzione_budget_tempo_s = float(target_seconds)
+            self._riduzione_budget_sorgente = "target_seconds"
+        else:
+            self.riduzione_budget_tempo_s = RIDUZIONE_BUDGET_TEMPO_S
+            self._riduzione_budget_sorgente = "default"
+        self.ultima_calibrazione_cognitiva: Optional[Dict[str, Any]] = None
+        self.ultimo_timing_probe: Optional[Dict[str, Any]] = None
+        self.ultimo_watchdog: Optional[Dict[str, Any]] = None
+        # Evidenza dichiarata (punto07p): ultima estrazione/riduzione, tagli contati.
+        self.ultima_estrazione: Optional[Dict[str, Any]] = None
+        self.ultima_riduzione: Optional[Dict[str, Any]] = None
         if _ignored:
             log.warning("ignored arguments: %s", ", ".join(sorted(_ignored)))
-        if api_key and self.base_url.startswith("http://") and not _is_local(self.base_url):
-            raise ValueError("refusing to send an api_key over plain http to a remote host")
+        # BUG6: guard prima di get_model_info/detect; bool vero richiesto
+        # ("yes"/1 rifiutati). Privato != sicuro: vedi _guard_http_api_key.
+        if not isinstance(allow_insecure_http_api_key, bool):
+            raise ValueError("allow_insecure_http_api_key deve essere un bool (True/False): %r"
+                             % (allow_insecure_http_api_key,))
+        self.allow_insecure_http_api_key = allow_insecure_http_api_key
+        _guard_http_api_key(self.base_url, api_key, self.allow_insecure_http_api_key)
+        self._model_forced = bool(model)
         if not model:
             try:
                 detected = get_model_info(self.base_url).get("model", "")
@@ -1912,6 +3216,7 @@ class LlamaCppClient:
         self.temperature_provider = temperature_provider
         self.n_ctx, self.auto_reduce, self.auto_max_tokens = n_ctx, auto_reduce, auto_max_tokens
         self.spill, self.spill_dir, self._store = spill, None, None
+        self.spill_chars = spill_chars
         self.persist_profile, self.target_seconds = persist_profile, target_seconds
         self.tokenizer, self.verify_tls, self.auto_reduce_mode = tokenizer, verify_tls, auto_reduce_mode
         self.cognitive_limit = int(cognitive_limit) if cognitive_limit else None
@@ -1963,21 +3268,166 @@ class LlamaCppClient:
         return profile_get(self._hw_key()) or {}
 
     def stats(self) -> Dict[str, Any]:
-        """Learned speed (tokens/s) and the n_ctx currently assumed."""
+        """Learned speed (tokens/s) and the n_ctx currently known (None if unknown)."""
         n_ctx = self._info()["n_ctx"]                 # first: it learns the model name used as profile key
         hw = self._hw()
         return {"tps": hw.get("tps"), "prefill_tps": hw.get("prefill_tps"),
                 "floor": hw.get("floor"), "n_ctx": n_ctx}
 
+    def profilo_grezzo(self) -> Dict[str, Any]:
+        """Raw profile/calibration measurements, JSON-serializable, zero cost.
+
+        Reads ONLY state already in memory or on disk: no network, no probes,
+        no calibration (never calls _info(), _hw_key() or _cog_stored(), which
+        may probe the server). Every field is {"valore", "sorgente", "timestamp"}
+        with sorgente in: misurato, assente, fallback, forzato, misurato_degradato.
+
+        Values are never clamped: a measured cpt of 4.5 stays 4.5. A stored
+        value beyond the caps profile_update applies to non-authoritative
+        writes (tps/prefill_tps 5000, msg_overhead 64, floor < 0) is flagged
+        misurato_degradato, not cut. A missing measurement is None/assente,
+        unless the code operates on a declared fallback (then fallback + its
+        value). timestamps come from the stored profile; None when the source
+        keeps none.
+        """
+        def entry(value: Any, sorgente: str, ts: Optional[float] = None) -> Dict[str, Any]:
+            return {"valore": value, "sorgente": sorgente, "timestamp": ts}
+
+        out: Dict[str, Any] = {}
+        out["base_url"] = entry(self.base_url, "forzato")
+        model = self.model or self._model_seen
+        if model:
+            out["model_id"] = entry(model, "forzato" if self._model_forced else "misurato")
+        else:
+            out["model_id"] = entry(None, "assente")
+
+        # Parallelismo: sola lettura della cache (nessun probe, zero cost).
+        # Entry valida: capacita + sorgente misurato/fallback + timestamp, con
+        # chiavi extra eta_s/ttl_s/chiave. Scaduta/legacy/invalida: valore None,
+        # sorgente assente, timestamp salvato se presente, motivo dichiarato.
+        pkey = _parallel_cache_key(self.base_url, model)
+        pd = _load_parallel_cache_dettagliato(self.base_url, model_id=model)
+        if pd is None:
+            out["parallelismo"] = entry(None, "assente")
+        elif pd["valida"] and not pd["scaduta"]:
+            pe = entry(pd["capacita"], pd["sorgente"], pd.get("timestamp"))
+            pe.update({"eta_s": pd["eta_s"], "ttl_s": pd["ttl_s"], "chiave": pkey})
+            out["parallelismo"] = pe
+        else:
+            pe = entry(None, "assente", pd.get("timestamp"))
+            pe["motivo"] = pd["motivo"]
+            out["parallelismo"] = pe
+
+        # n_ctx from what is already known: user override, else the model-info
+        # cache (source server/user/server_error; unknown = assente). No cache
+        # and no override = assente.
+        n_ctx: Optional[int] = None
+        if self.n_ctx:
+            n_ctx = int(self.n_ctx)
+            out["n_ctx"] = entry(n_ctx, "forzato")
+        else:
+            with _MODEL_LOCK:
+                hit = _MODEL_CACHE.get(self.base_url)
+            if hit:
+                info = hit[1]
+                if info.get("n_ctx") is None:
+                    # Cache con rilevamento sconosciuto (punto07f): assente
+                    # dichiarato, mai int(None) ne' un fallback numerico.
+                    out["n_ctx"] = entry(None, "assente")
+                else:
+                    n_ctx = int(info["n_ctx"])
+                    src = {"server": "misurato", "user": "forzato"}.get(info.get("source"), "fallback")
+                    out["n_ctx"] = entry(n_ctx, src)
+            else:
+                out["n_ctx"] = entry(None, "assente")
+
+        # Same key _hw_key() builds, without its model-resolution probe.
+        key = "%s|%s" % (_root_url(self.base_url).lower(), model or "-")
+        hw = profile_get(key) or {}
+        ts = hw.get("ts")
+        caps = {k: PROFILO_SOGLIE_SOSPETTO[k] for k in ("tps", "prefill_tps", "msg_overhead")}
+        # Fallbacks the code actually uses when the measurement is missing:
+        # tps 2.0 and prefill max(gen*5, 10)=10.0 in calcola_timeout_adattivo,
+        # msg_overhead OVERHEAD_MESSAGGIO_FALLBACK in _prompt_tokens (politica
+        # dichiarata, non misura), cpt _cpt("text") in estimate_tokens.
+        fallbacks = {"tps": 2.0, "prefill_tps": 10.0, "msg_overhead": OVERHEAD_MESSAGGIO_FALLBACK, "cpt": _cpt("text")}
+        for name in ("tps", "prefill_tps", "floor", "msg_overhead", "cpt"):
+            if name in hw:
+                val = hw[name]
+                anomalous = (name in caps and val > caps[name]) or (name == "floor" and val < 0)
+                out[name] = entry(val, "misurato_degradato" if anomalous else "misurato", ts)
+            elif name in fallbacks:
+                out[name] = entry(fallbacks[name], "fallback")
+            else:
+                out[name] = entry(None, "assente")
+        for name, val in hw.items():
+            if name not in out and name not in ("ts", "_saved"):
+                out[name] = entry(val, "misurato", ts)
+
+        forced = self.cognitive_limit or _env_int("BOCCONCINI_COGNITIVE_LIMIT")
+        cog: Optional[Dict[str, Any]] = None
+        if forced and forced > 0:
+            out["finestra_cognitiva"] = entry(int(forced), "forzato")
+            out["degraded"] = entry(None, "assente")
+        else:
+            e = self._cog_read().get(key)
+            if isinstance(e, dict):
+                v = e.get("limit")
+                # Same applicability rule as _cog_stored: the entry must match
+                # the current n_ctx. An unknown n_ctx cannot invalidate it.
+                if (isinstance(v, (int, float)) and v > 0
+                        and (n_ctx is None or int(e.get("n_ctx") or 0) == n_ctx)):
+                    cog = e
+            if cog is not None:
+                deg = bool(cog.get("degraded"))
+                out["finestra_cognitiva"] = entry(cog["limit"],
+                                                  "misurato_degradato" if deg else "misurato",
+                                                  cog.get("ts"))
+                out["degraded"] = entry(deg, "misurato", cog.get("ts"))
+            else:
+                out["finestra_cognitiva"] = entry(None, "assente")
+                out["degraded"] = entry(None, "assente")
+
+        tok = self.tokenizer
+        if tok is None:
+            out["tokenizer_esatto"] = entry(None, "assente")
+        elif self._exact_counts():
+            out["tokenizer_esatto"] = entry(True, "misurato")
+        else:
+            out["tokenizer_esatto"] = entry(False, "fallback")
+        return out
+
     def working_budget(self, reserve: int = 512) -> int:
         """Prompt budget: context minus reserve, capped by the cognitive window.
-        Reads the stored value: asking for a budget must never start a calibration."""
-        n_ctx = int(self._info()["n_ctx"])
-        budget = int(n_ctx * CTX_MARGIN) - max(0, int(reserve))
+        Returns the REAL value, even <= 0: no floor invents space that is not there.
+        Reads the stored value: asking for a budget must never start a calibration.
+
+        n_ctx sconosciuto (punto07f): se una finestra cognitiva e' misurata/forzata
+        vale quella (cog - reserve); altrimenti ValueError dichiarato "n_ctx
+        sconosciuto", mai un budget inventato.
+        """
+        n_ctx = self._info()["n_ctx"]
         cog = self._cog_stored()
+        if n_ctx is None:
+            if cog:
+                return int(cog) - max(0, int(reserve))
+            raise ValueError("n_ctx sconosciuto: working_budget non puo' calcolare una finestra; "
+                             "passa n_ctx=... al client o misura/forza la finestra cognitiva "
+                             "(calibra(), cognitive_limit=)")
+        budget = finestra_utilizzabile(n_ctx, frazione_politica=self.ctx_margin)["usable"] - max(0, int(reserve))
         if cog:
             budget = min(budget, int(cog))
-        return max(200, budget)
+        return budget
+
+    def margine_contesto(self) -> Dict[str, Any]:
+        """Finestra utilizzabile corrente (punto07g): politica ctx_margin, non misura.
+
+        n_ctx dal costruttore o dal rilevamento; sconosciuto = dict assente
+        dichiarato (usable/margine_token None), nessun crash, nessun numero
+        inventato.
+        """
+        n_ctx = self.n_ctx or self._info()["n_ctx"]
+        return finestra_utilizzabile(n_ctx, frazione_politica=self.ctx_margin)
 
     def _exact_counts(self) -> bool:
         """True when prompt sizes come from the server tokenizer, not from the estimate."""
@@ -1995,21 +3445,48 @@ class LlamaCppClient:
         We sent ~ptoks tokens, the server declares prompt_tokens_real: a large
         shortfall means the context was cut. Skipped on Ollama, where
         prompt_eval_count counts only the tokens evaluated after a cache hit.
+
+        Punto07m: vicinanza/soglie sono POLITICA dichiarata (costanti
+        TRONCAMENTO_*, kwargs del costruttore), non misure; rapporto, real e
+        slack sono evidenza grezza. reply.meta["troncamento"] viene scritto
+        sempre, anche quando il taglio non scatta: sconosciuto != tagliato.
         """
-        if (self._url_ok or "").endswith("/api/chat"):
-            return
         real = reply.meta.get("prompt_tokens_real")
-        if not isinstance(real, int) or real <= 0 or ptoks <= 0:
+        real_ok = isinstance(real, int) and real > 0 and ptoks > 0
+        exact = self._exact_counts()
+        info: Dict[str, Any] = {
+            "controllato": False, "motivo": "",
+            "prompt_tokens_sent": ptoks,
+            "prompt_tokens_real": real if real_ok else None,
+            "rapporto": (real / ptoks) if real_ok else None,
+            "soglia_usata": None, "conteggio": "esatto" if exact else "stimato",
+            "slack": None, "usable": None, "vicinanza": self.troncamento_vicinanza}
+        reply.meta["troncamento"] = info
+        if (self._url_ok or "").endswith("/api/chat"):
+            info["motivo"] = "ollama_cache"
+            return
+        if not real_ok:
+            info["motivo"] = "real_assente_o_invalido"
             return
         # A cut is only possible NEAR the window. Far from it, a shortfall is our
         # own estimate (tool schema + learned per-message overhead), not a server
         # truncation: flagging it would skip retries on a perfectly healthy reply.
-        usable = int((self.n_ctx or self._info()["n_ctx"]) * CTX_MARGIN)
-        if ptoks < usable * 0.9:
+        n = self.n_ctx or self._info()["n_ctx"]
+        if not n:
+            info["motivo"] = "finestra_sconosciuta"   # punto07f: la vicinanza non e' giudicabile
             return
-        slack = max(16, min(64, ptoks // 10))
-        if real >= ptoks * (0.90 if self._exact_counts() else 0.55) or real >= ptoks - slack:
+        usable = finestra_utilizzabile(n, frazione_politica=self.ctx_margin)["usable"]
+        info["usable"] = usable
+        if ptoks < usable * self.troncamento_vicinanza:
+            info["motivo"] = "lontano_dalla_finestra"
             return
+        slack = max(TRONCAMENTO_SLACK_MIN, min(TRONCAMENTO_SLACK_MAX, ptoks // TRONCAMENTO_SLACK_DIVISORE))
+        soglia = self.troncamento_soglia_esatta if exact else self.troncamento_soglia_stimata
+        info.update({"controllato": True, "slack": slack, "soglia_usata": soglia})
+        if real >= ptoks * soglia or real >= ptoks - slack:
+            info["motivo"] = "sopra_soglia"
+            return
+        info["motivo"] = "tagliato"
         reply.meta["prompt_truncated"] = True
         reply.meta["prompt_tokens_sent"] = ptoks
         log.warning("server processed %d of ~%d prompt tokens: context cut silently", real, ptoks)
@@ -2036,11 +3513,16 @@ class LlamaCppClient:
                             # overhead would count the same error twice
         tt = 0
         per_msg = (real - content - tt) / max(1, len(msgs))
-        if 1.0 <= per_msg <= 64.0:
+        # Punto07b (3.5): a measured overhead is kept raw at any positive
+        # size (suspicion recorded by profile_update, never discarded for
+        # exceeding 64); a non-positive value is declared in the log.
+        if per_msg > 0:
             profile_update(self._hw_key(), overhead=per_msg, persist=self.persist_profile)
-            if content > 0:
-                if not getattr(self, "_probe_fill", False):
-                    profile_update(self._hw_key(), cpt=len(text.encode("ascii", "ignore")) / content, persist=self.persist_profile)
+        else:
+            log.warning("overhead misurato non positivo scartato dichiarato: %s token/msg (real=%s content=%s msgs=%s)",
+                        per_msg, real, content, len(msgs))
+        if content > 0 and not getattr(self, "_probe_fill", False):
+            profile_update(self._hw_key(), cpt=len(text.encode("ascii", "ignore")) / content, persist=self.persist_profile)
 
     def _get_tokenizer(self) -> Optional[Any]:
         """The server tokenizer, discovered lazily on local servers only (a cloud
@@ -2066,21 +3548,53 @@ class LlamaCppClient:
         except Exception:
             return None
 
-    def _prompt_tokens(self, msgs: List[Dict[str, Any]], tools_tokens: int = 0) -> int:
-        """Exact content count when the server has a tokenizer (else a pessimistic
-        estimate) plus the learned chat-template overhead per message."""
+    def _prompt_tokens_dettagliato(self, msgs: List[Dict[str, Any]], tools_tokens: int = 0) -> Dict[str, Any]:
+        """Conteggio del prompt con evidenza delle sorgenti (punto07m).
+
+        contenuto: conteggio esatto del tokenizer server ("esatto"), altrimenti
+        stima pessimistica ("stima_cpt"). overhead_per_messaggio: misura del
+        profilo solo se numero finito > 0 (bool escluso); assente/zero/negativo/
+        NaN/stringa = fallback dichiarato (POLITICA, non misura: costante
+        OVERHEAD_MESSAGGIO_FALLBACK o kwarg overhead_messaggio_fallback=).
+        """
         text = "\n".join(_as_text(m.get("content")) for m in msgs)
         n = self._exact_content(text)
         if n is None:
             n = estimate_tokens(text, detect_kind(text), self._hw().get("cpt"))
-        per_msg = self._hw().get("msg_overhead") or 8.0
-        return n + int(per_msg * len(msgs)) + int(tools_tokens or 0)
+            sorgente_contenuto = "stima_cpt"
+        else:
+            sorgente_contenuto = "esatto"
+        raw = self._hw().get("msg_overhead")
+        if _num_finito(raw) and raw > 0:
+            per_msg = float(raw)
+            sorgente_overhead = "misurato"
+        else:
+            per_msg = self.overhead_messaggio_fallback
+            sorgente_overhead = "fallback_dichiarato"
+        overhead_totale = int(per_msg * len(msgs))
+        strumenti = int(tools_tokens or 0)
+        return {"token": n + overhead_totale + strumenti,
+                "contenuto": n, "sorgente_contenuto": sorgente_contenuto,
+                "overhead_per_messaggio": per_msg, "sorgente_overhead": sorgente_overhead,
+                "messaggi": len(msgs), "overhead_totale": overhead_totale,
+                "strumenti": strumenti,
+                "politica": "overhead_fallback_dichiarato" if sorgente_overhead == "fallback_dichiarato" else None}
+
+    def _prompt_tokens(self, msgs: List[Dict[str, Any]], tools_tokens: int = 0) -> int:
+        """Exact content count when the server has a tokenizer (else a pessimistic
+        estimate) plus the learned chat-template overhead per message.
+
+        Solo il totale: l'evidenza (sorgenti, overhead, politica del fallback)
+        e' in _prompt_tokens_dettagliato. Numeri identici allo storico per
+        misure valide.
+        """
+        return self._prompt_tokens_dettagliato(msgs, tools_tokens)["token"]
 
     # -- cognitive window ----------------------------------------------------
     # Nominal n_ctx is not the usable window: a small model can hold 4096 tokens
     # and still lose the thread at 1500. Nothing else here can see it: the server
     # processes every token, no error is raised, the answer is simply wrong.
-    _COG_STEPS = (512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192)
+    _COG_STEPS = SCALA_COGNITIVA_PASSI  # alias compat (punto07n): il corpo usa self.scala_cognitiva_passi
 
     # Transport failures (server down, HTTP 5xx, connection reset, busy) say
     # nothing about the model. Counting them as cognitive failures can store a
@@ -2088,7 +3602,7 @@ class LlamaCppClient:
     # mid-ladder and the last PASSING step was stored as the limit.
     _TRANSPORT_KINDS = frozenset(
         {"connection", "http", "server", "busy", "aborted", "stream_interrupted"})
-    _TRANSPORT_BACKOFF_S = 2.0
+    _TRANSPORT_BACKOFF_S = PROBE_TRASPORTO_BACKOFF_S  # alias compat (punto07n): il corpo usa self.probe_trasporto_backoff_s
 
     _COG_LOCK = threading.Lock()
 
@@ -2124,10 +3638,12 @@ class LlamaCppClient:
         forced = self.cognitive_limit or _env_int("BOCCONCINI_COGNITIVE_LIMIT")
         if forced and forced > 0:
             return int(forced)
-        n_ctx = int(self._info()["n_ctx"])
+        n_ctx = self._info()["n_ctx"]
         with self._COG_LOCK:
             e = self._cog_read().get(self._hw_key())
-        if isinstance(e, dict) and int(e.get("n_ctx") or 0) == n_ctx:
+        # n_ctx sconosciuto (None) non invalida una misura esistente (punto07f),
+        # stessa regola di profilo_grezzo.
+        if isinstance(e, dict) and (n_ctx is None or int(e.get("n_ctx") or 0) == n_ctx):
             v = e.get("limit")
             if isinstance(v, (int, float)) and v > 0:
                 if e.get("degraded"):
@@ -2137,16 +3653,20 @@ class LlamaCppClient:
                     if self._hw_key() not in warned:
                         warned.add(self._hw_key())
                         log.warning("using a degraded cognitive measurement (%d tokens at "
-                                    "n_ctx=%d, taken while the server was unstable; "
+                                    "n_ctx=%s, taken while the server was unstable; "
                                     "re-measure on a healthy server or override with "
                                     "cognitive_limit=)", int(v), n_ctx)
                 return int(v)
         return None
 
-    def _cog_store(self, limit: int, n_ctx: int, degraded: bool = False) -> None:
+    def _cog_store(self, limit: int, n_ctx: int, degraded: bool = False,
+                   evidenza: Optional[Dict[str, Any]] = None) -> None:
         """Write immediately and atomically. Never throttled: losing this costs
         another calibration run. ``degraded`` marks a window measured while the
-        server was unstable (transport errors mid-ladder)."""
+        server was unstable (transport errors mid-ladder). ``evidenza`` (punto07n)
+        aggiunge l'intervallo pass/fail della ladder: il limite salvato e' solo
+        l'ultimo passo superato, non un confine esatto. Le entry senza
+        "intervallo" (file vecchi) si leggono esattamente come prima."""
         p = self._cog_path()
         if p is None or not self.persist_profile:
             return
@@ -2155,6 +3675,12 @@ class LlamaCppClient:
             entry: Dict[str, Any] = {"limit": int(limit), "n_ctx": int(n_ctx), "ts": time.time()}
             if degraded:
                 entry["degraded"] = True
+            if evidenza is not None:
+                entry["intervallo"] = {"superato": evidenza.get("ultimo_superato"),
+                                       "fallito": evidenza.get("primo_fallito"),
+                                       "inconclusivo": evidenza.get("primo_inconclusivo"),
+                                       "passi": evidenza.get("passi_eseguiti", []),
+                                       "scala": evidenza.get("sorgente_passi")}
             entries[self._hw_key()] = entry
             try:
                 p.parent.mkdir(parents=True, exist_ok=True)
@@ -2171,8 +3697,10 @@ class LlamaCppClient:
 
         One source for the probe max_tokens and for the ceiling it may test:
         as two literals they had drifted (32 reserved against 96 generated).
+        Valore effettivo dal kwarg probe_generazione= (default
+        PROBE_COGNITIVA_GENERAZIONE: politica dichiarata, non misura).
         """
-        return 96
+        return self.probe_generazione
 
     def _cog_probe(self, target: int, n_ctx: int) -> Optional[bool]:
         """Needle-in-the-middle at ~``target`` prompt tokens.
@@ -2182,7 +3710,9 @@ class LlamaCppClient:
         needle could be served from the server KV cache. The filler is sized by
         MEASURED tokens, never by characters. None means "could not test".
         """
-        needle = "%04d" % (int.from_bytes(os.urandom(2), "big") % 9000 + 1000)
+        cifre = PROBE_COGNITIVA_CIFRE_NEEDLE
+        minimo = 10 ** (cifre - 1)
+        needle = "%0*d" % (cifre, int.from_bytes(os.urandom(2), "big") % (9 * minimo) + minimo)
         unit = "La procedura descrive i passaggi dell'analisi del documento. "
 
         def count(s: str) -> int:
@@ -2220,15 +3750,59 @@ class LlamaCppClient:
         gen = self._probe_gen()
         # Reserve exactly the generation we ask for: a second literal here
         # drifted to 32 while max_tokens stayed 96, so the probe overflowed.
-        if ptoks > int(n_ctx * CTX_MARGIN) - gen:
+        if ptoks > finestra_utilizzabile(n_ctx, frazione_politica=self.ctx_margin)["usable"] - gen:
             log.warning("cognitive probe target %d built %d prompt tokens: "
                         "over the reserved window, skipped (no failure, no pass)", target, ptoks)
             return None
-        c = _Call(msgs, temperature=0.0, max_tokens=gen, thinking=False, continua=False, stream=False)
+        c = _Call(msgs, temperature=TEMPERATURA_ESTRAZIONE, max_tokens=gen, thinking=False, continua=False, stream=False)
         r = self._turn_once(c, msgs, gen, False, None, None, ptoks, None)
         answer = (r.text or "") + " " + (r.reasoning or "")
         log.info("cognitive probe: %d tokens, needle %s, answer %r", ptoks, needle, (r.text or "")[:40])
         return ptoks if needle in re.sub(r"[\s.,'\-]", "", answer) else False   # the size ACTUALLY tested, not the target
+
+    def scala_cognitiva(self, n_ctx: Optional[int] = None) -> Dict[str, Any]:
+        """Evidenza della scala cognitiva (punto07n): strumento di misura
+        DICHIARATO (politica "scala_dichiarata"), non una misura del modello.
+
+        La risoluzione della scala e' l'intervallo pass/fail che
+        _cognitive_limit registra (ultimo_superato, primo_fallito,
+        primo_inconclusivo): il limite salvato e' solo l'ultimo passo
+        superato, sconosciuto != stimato.
+
+        n_ctx sconosciuto: ValueError dichiarato (punto07f), nessuna scala
+        inventata. Passi dal kwarg scala_cognitiva_passi= (sorgente
+        "default"|"chiamante"); il ceiling si aggiunge solo se
+        > SCALA_COGNITIVA_CEILING_MIN e l'ultimo passo resta sotto
+        ceiling * SCALA_COGNITIVA_CEILING_FRAZIONE.
+        """
+        if not n_ctx:
+            n_ctx = self._info()["n_ctx"]
+        if not n_ctx:
+            raise ValueError("n_ctx sconosciuto: calibrazione cognitiva non fattibile, "
+                             "nessuna scala inventata; passa n_ctx=... o rileva il server")
+        n_ctx = int(n_ctx)
+        gen = self._probe_gen()
+        ceiling = finestra_utilizzabile(n_ctx, frazione_politica=self.ctx_margin)["usable"] - gen
+        passi = [t for t in self.scala_cognitiva_passi if t <= ceiling]
+        aggiunto = False
+        if ceiling > SCALA_COGNITIVA_CEILING_MIN and (not passi or passi[-1] < ceiling * SCALA_COGNITIVA_CEILING_FRAZIONE):
+            ultimo = passi[-1] if passi else None
+            passi.append(ceiling)
+            aggiunto = True
+            motivo = ("nessun passo della scala <= ceiling %d: aggiunto il ceiling" % ceiling if ultimo is None
+                      else "ultimo passo %d < ceiling %d * %.2f = %.1f: aggiunto il ceiling"
+                           % (ultimo, ceiling, SCALA_COGNITIVA_CEILING_FRAZIONE,
+                              ceiling * SCALA_COGNITIVA_CEILING_FRAZIONE))
+        elif ceiling <= SCALA_COGNITIVA_CEILING_MIN:
+            motivo = ("ceiling %d <= SCALA_COGNITIVA_CEILING_MIN %d: ceiling non aggiunto"
+                      % (ceiling, SCALA_COGNITIVA_CEILING_MIN))
+        else:
+            motivo = ("ultimo passo %d >= ceiling %d * %.2f = %.1f: ceiling non aggiunto"
+                      % (passi[-1], ceiling, SCALA_COGNITIVA_CEILING_FRAZIONE,
+                         ceiling * SCALA_COGNITIVA_CEILING_FRAZIONE))
+        return {"passi": passi, "ceiling": ceiling, "generazione_riservata": gen,
+                "politica": "scala_dichiarata", "sorgente_passi": self._scala_passi_sorgente,
+                "ceiling_aggiunto": aggiunto, "motivo_ceiling": motivo}
 
     def _cognitive_limit(self, n_ctx: Optional[int] = None,
                          probe_all_steps: Optional[bool] = None) -> int:
@@ -2252,29 +3826,45 @@ class LlamaCppClient:
         that reach ``_cognitive_limit()`` directly. A transport error observed in
         EITHER try marks the step degraded (conservative: better a flagged window
         than an unflagged one).
+
+        Punto07n: la scala viene da scala_cognitiva() (strumento di misura
+        dichiarato); la risoluzione e' l'intervallo pass/fail registrato in
+        self.ultima_calibrazione_cognitiva e persistito come "intervallo"
+        nella entry: il limite salvato e' solo l'ultimo passo superato.
         """
         stored = self._cog_stored()
         if stored:
             return stored
         if probe_all_steps is None:
             probe_all_steps = self.probe_all_steps
+        # Punto07f/07n: senza n_ctx la scala non esiste; niente 4096 inventato.
+        # Il ValueError dichiarato viene da scala_cognitiva (calibra_dettagliata
+        # lo riporta in errori, calibra lo propaga).
+        scala = self.scala_cognitiva(n_ctx)
         n_ctx = int(n_ctx or self._info()["n_ctx"])
-        ceiling = int(n_ctx * CTX_MARGIN) - self._probe_gen()
-        steps = [t for t in self._COG_STEPS if t <= ceiling]
-        if ceiling > 256 and (not steps or steps[-1] < ceiling * 0.85):
-            steps.append(ceiling)
+        steps = scala["passi"]
         hw = self._hw()
-        pre, gen = hw.get("prefill_tps") or 3.0, hw.get("tps") or 3.0
-        log.warning("measuring the cognitive window: up to %d probes, about %.0f min "
+        pre, gen = hw.get("prefill_tps"), hw.get("tps")
+        if _num_finito(pre) and pre > 0 and _num_finito(gen) and gen > 0:
+            durata = "about %.0f min" % (sum(t / pre + self._probe_gen() / gen for t in steps) / 60.0)
+        else:
+            # Punto07n: velocita' non misurata = durata SCONOSCIUTA, non una
+            # stima inventata (il vecchio "or 3.0" dichiarava minuti falsi).
+            durata = "durata SCONOSCIUTA (velocita' non misurata)"
+        log.warning("measuring the cognitive window: up to %d probes, %s "
                     "(once per model + n_ctx, then read from disk)%s",
-                    len(steps), sum(t / pre + 96 / gen for t in steps) / 60.0,
+                    len(steps), durata,
                     " [all steps]" if probe_all_steps else "")
         limit, failed, degraded = 0, False, False
-        with lavoro_atomico(self.base_url):
+        ultimo_superato: Optional[int] = None
+        primo_fallito: Optional[int] = None
+        primo_inconclusivo: Optional[int] = None
+        passi_eseguiti: List[Dict[str, Any]] = []
+        with lavoro_atomico(self.base_url, model_id=(self.model or self._model_seen)):
             for target in steps:
                 ok: Any = None
                 saw_transport = False
-                for _try in range(2):
+                for _try in range(self.probe_trasporto_tentativi):
                     try:
                         ok = self._cog_probe(target, n_ctx)
                     except ModelError as exc:
@@ -2283,16 +3873,26 @@ class LlamaCppClient:
                         log.warning("cognitive probe at %d failed%s: %s",
                                     target, " (transport)" if transport else "", exc)
                         ok = None
-                        if transport and _try == 0:
-                            time.sleep(self._TRANSPORT_BACKOFF_S)
+                        if transport and _try < self.probe_trasporto_tentativi - 1:
+                            time.sleep(self.probe_trasporto_backoff_s)
                     if ok:
                         break
                 if ok is False and not probe_all_steps:
                     failed = True               # real wrong answer: end of the ladder
+                    passi_eseguiti.append({"taglia": target, "esito": "fallito"})
+                    if primo_fallito is None:
+                        primo_fallito = target
                     break
                 if ok is False:
+                    passi_eseguiti.append({"taglia": target, "esito": "fallito"})
+                    if primo_fallito is None:
+                        primo_fallito = target
                     continue                    # all-steps: a hole must not reset the best pass
                 if ok is None:
+                    passi_eseguiti.append({"taglia": target,
+                                           "esito": "inconclusivo_trasporto" if saw_transport else "inconclusivo"})
+                    if primo_inconclusivo is None:
+                        primo_inconclusivo = target
                     if saw_transport:
                         degraded = True
                         log.warning("cognitive probe at %d inconclusive (transport): it "
@@ -2307,8 +3907,19 @@ class LlamaCppClient:
                         break
                     continue
                 limit = int(ok)
+                ultimo_superato = limit
+                passi_eseguiti.append({"taglia": target, "esito": "superato"})
+        evidenza = {"n_ctx": n_ctx, "limite": limit,
+                    "passi": steps, "ceiling": scala["ceiling"],
+                    "generazione_riservata": scala["generazione_riservata"],
+                    "politica": scala["politica"], "sorgente_passi": scala["sorgente_passi"],
+                    "ceiling_aggiunto": scala["ceiling_aggiunto"], "motivo_ceiling": scala["motivo_ceiling"],
+                    "ultimo_superato": ultimo_superato, "primo_fallito": primo_fallito,
+                    "primo_inconclusivo": primo_inconclusivo, "passi_eseguiti": passi_eseguiti,
+                    "degraded": degraded, "interrotta_da_fallimento": failed}
+        self.ultima_calibrazione_cognitiva = evidenza
         if limit:
-            self._cog_store(limit, n_ctx, degraded=degraded)
+            self._cog_store(limit, n_ctx, degraded=degraded, evidenza=evidenza)
             log.warning("cognitive window: %d tokens (n_ctx=%d)%s", limit, n_ctx,
                         " (degraded: transport errors during the measurement)" if degraded else "")
         else:
@@ -2354,30 +3965,56 @@ class LlamaCppClient:
 
         ttft = floor + P/rate has two unknowns: one call cannot separate them,
         and deriving rate from that same call makes floor identically zero.
-        Two sizes solve the 2x2 system. max_tokens=1 keeps decode out of it.
+        Two sizes solve the 2x2 system. TIMING_MAX_TOKENS keeps decode out of it.
         Returns (rate, floor), or None when the sample is not usable.
+
+        Punto07n: taglie dalle costanti politica dichiarata (TIMING_HI_MIN/
+        HI_DIVISORE/LO_MIN/LO_DIVISORE, valori storici). L'evidenza e' SEMPRE
+        scritta in self.ultimo_timing_probe (anche su None): punti misurati,
+        rate/floor, residui e motivo dello scarto. Con 2 punti e 2 incognite
+        il fit e' esatto: i residui sono [0.0, 0.0] per costruzione, dichiarati
+        come tali (non e' confidenza statistica). Sconosciuto != stimato.
         """
-        n_ctx = int(self._info()["n_ctx"])
-        hi = min(max(64, int(base) // 8), int(n_ctx * CTX_MARGIN) - 1)
-        lo = max(16, hi // 3)
+        n_ctx = self._info()["n_ctx"]
+        ev: Dict[str, Any] = {"base": int(base), "hi": None, "lo": None, "punti": [],
+                              "rate": None, "floor": None, "residui": None, "motivo": None}
+        self.ultimo_timing_probe = ev
+        if not n_ctx:
+            ev["motivo"] = "finestra_sconosciuta"   # punto07f: campione non utilizzabile
+            return None
+        hi = min(max(TIMING_HI_MIN, int(base) // TIMING_HI_DIVISORE),
+                 finestra_utilizzabile(n_ctx, frazione_politica=self.ctx_margin)["usable"] - 1)
+        lo = max(TIMING_LO_MIN, hi // TIMING_LO_DIVISORE)
+        ev["hi"], ev["lo"] = hi, lo
         if hi <= lo:
+            ev["motivo"] = "taglie_non_crescenti"
             return None
         pts = []
         for tgt in (lo, hi):
             msgs, P = self._sized_prompt(tgt)
             if P <= 0:
+                ev["motivo"] = "prompt_vuoto"
                 return None
-            c = _Call(msgs, temperature=0.0, max_tokens=1, thinking=False,
+            c = _Call(msgs, temperature=TEMPERATURA_ESTRAZIONE, max_tokens=TIMING_MAX_TOKENS, thinking=False,
                       continua=False, stream=False)
             t0 = time.monotonic()
-            self._turn_once(c, msgs, 1, False, None, None, P, None)
-            pts.append((P, time.monotonic() - t0))
+            self._turn_once(c, msgs, TIMING_MAX_TOKENS, False, None, None, P, None)
+            secondi = time.monotonic() - t0
+            pts.append((P, secondi))
+            ev["punti"].append({"target": tgt, "prompt_tokens": P, "secondi": secondi})
         (p1, t1), (p2, t2) = pts
         if p2 <= p1 or t2 <= t1:
+            ev["motivo"] = "tempi_non_crescenti"
             return None
         rate = (p2 - p1) / (t2 - t1)
         floor = (t1 * p2 - t2 * p1) / (p2 - p1)
-        return (rate, floor) if rate > 0 and floor >= 0 else None
+        ev["rate"], ev["floor"] = rate, floor
+        if rate > 0 and floor >= 0:
+            # fit esatto su 2 punti / 2 incognite: residui nulli per costruzione
+            ev["residui"] = [t1 - (floor + p1 / rate), t2 - (floor + p2 / rate)]
+            return (rate, floor)
+        ev["motivo"] = "rate_o_floor_invalidi"
+        return None
 
     def calibra(self) -> int:
         """Measure the cognitive window NOW (minutes on a phone). Never called implicitly.
@@ -2385,8 +4022,11 @@ class LlamaCppClient:
         Returns the size in tokens, or 0 when the test was inconclusive. Afterwards the value
         is read from disk and ``chat_full`` shrinks bigger prompts to it (auto_reduce) instead
         of sending them. Set it by hand with ``cognitive_limit=`` or BOCCONCINI_COGNITIVE_LIMIT.
+
+        n_ctx sconosciuto e nessuna finestra cognitiva nota (punto07f): ValueError
+        dichiarato "n_ctx sconosciuto", nessuna scala su un numero inventato.
         """
-        n_ctx = int(self._info()["n_ctx"])
+        n_ctx = self._info()["n_ctx"]
         limit = self._cognitive_limit(n_ctx)
         if not (isinstance(self._hw().get("floor"), (int, float))
                 and self._hw().get("prefill_id")):
@@ -2398,9 +4038,133 @@ class LlamaCppClient:
                 log.info("timing probe: prefill %.2f t/s, floor %.3f s", rate, floor)
         return limit
 
-    def _plan(self, c: _Call, n_ctx: int, ptoks: int) -> Dict[str, Any]:
+    def calibra_dettagliata(self) -> Dict[str, Any]:
+        """Same calibration as calibra(), reported as a JSON-serializable dict.
+
+        calibra() is left untouched: it does not catch exceptions from the
+        timing probe, so delegating it here could change an edge case. This
+        method re-runs the SAME helpers in the SAME order (_info,
+        _cognitive_limit, _timing_probe_guarded, profile_update) and observes
+        every probe attempt through a transparent instance-level wrapper around
+        _cog_probe (records and re-raises, never alters a result). Ladder,
+        probe sizes and timeouts are not modified.
+
+        Report: the profilo_grezzo() fields taken AFTER the run (same entry
+        shape {"valore", "sorgente", "timestamp"}, no new clamps), plus:
+        - degraded: plain bool, False when no measured window is known
+          (finestra_cognitiva.sorgente tells assente/forzato apart).
+        - passi: one entry per probe ATTEMPT, retries included,
+          {taglia, esito: superato/fallito/errore, dettaglio}. A fit-guard or
+          non-transport inconclusive result is "errore" with an explicit
+          "inconclusivo" detail: it is not a cognitive failure.
+        - timing: prefill_tps/floor/tps entries plus tps_fresco (True only if
+          the tps value appeared or changed during THIS run: the shared hw
+          timestamp also moves for overhead/cpt, so it cannot prove freshness)
+          and sonda_timing {eseguita, riuscita}.
+        - ladder_eseguita: False when the window came from disk/override and
+          no probe ran. inizio/fine: time.time() at start/end of the run.
+        - errori: short strings for server/network failures; unlike calibra(),
+          an exception is reported here instead of propagating.
+        """
+        def entry(value: Any, sorgente: str, ts: Optional[float] = None) -> Dict[str, Any]:
+            return {"valore": value, "sorgente": sorgente, "timestamp": ts}
+
+        inizio = time.time()
+        passi: List[Dict[str, Any]] = []
+        errori: List[str] = []
+        transport_taglie = set()
+        passate = set()
+        tentativi: Dict[int, int] = {}
+        limit = 0
+        n_ctx_val: Optional[int] = None
+        key_pre = ""
+        hw_pre: Dict[str, float] = {}
+        sonda = {"eseguita": False, "riuscita": False}
+        try:
+            n_ctx_val = self._info()["n_ctx"]
+            key_pre = self._hw_key()
+            hw_pre = profile_get(key_pre) or {}
+            orig = self._cog_probe
+
+            def osservatore(target: int, n_ctx: int):
+                t = int(target)
+                tentativi[t] = tentativi.get(t, 0) + 1
+                nota = "" if tentativi[t] == 1 else " (tentativo %d)" % tentativi[t]
+                try:
+                    ok = orig(target, n_ctx)
+                except ModelError as exc:
+                    kind = getattr(exc, "kind", "")
+                    if kind in self._TRANSPORT_KINDS:
+                        transport_taglie.add(t)
+                    passi.append({"taglia": t, "esito": "errore",
+                                  "dettaglio": "%s: %s%s" % (kind or "errore", str(exc)[:120], nota)})
+                    errori.append("sonda %d: %s (%s)" % (t, str(exc)[:120], kind or "errore"))
+                    raise
+                if ok:
+                    passate.add(t)
+                    passi.append({"taglia": t, "esito": "superato",
+                                  "dettaglio": "%d token reali passati%s" % (int(ok), nota)})
+                elif ok is False:
+                    passi.append({"taglia": t, "esito": "fallito",
+                                  "dettaglio": "needle perso: risposta errata%s" % nota})
+                else:
+                    passi.append({"taglia": t, "esito": "errore",
+                                  "dettaglio": "inconclusivo (fit-guard o errore non-trasporto), "
+                                               "nessun fallimento cognitivo%s" % nota})
+                return ok
+
+            istanza = "_cog_probe" in self.__dict__
+            prec = self.__dict__.get("_cog_probe")
+            self._cog_probe = osservatore
+            try:
+                limit = self._cognitive_limit(n_ctx_val)
+            finally:
+                if istanza:
+                    self._cog_probe = prec
+                else:
+                    del self._cog_probe
+            hw = self._hw()
+            if not (isinstance(hw.get("floor"), (int, float)) and hw.get("prefill_id")):
+                sonda["eseguita"] = True
+                got = self._timing_probe_guarded(limit or n_ctx_val)
+                if got:
+                    rate, floor = got
+                    sonda["riuscita"] = True
+                    profile_update(self._hw_key(), prefill_tps=rate, floor=floor,
+                                   persist=self.persist_profile, force=True, authoritative=True)
+                    log.info("timing probe: prefill %.2f t/s, floor %.3f s", rate, floor)
+        except Exception as exc:
+            errori.append("calibrazione interrotta: %s: %s" % (type(exc).__name__, str(exc)[:160]))
+        fine = time.time()
+
+        out = self.profilo_grezzo()
+        key_post = "%s|%s" % (_root_url(self.base_url).lower(), self.model or self._model_seen or "-")
+        hw_post = profile_get(key_post) or {}
+        if limit > 0 and out["finestra_cognitiva"]["sorgente"] == "assente":
+            # Persistence off (or write failed): the ladder measured but nothing
+            # was stored. Report the returned value; degraded is inferred from
+            # the attempts (transport error on a step that never passed).
+            out["finestra_cognitiva"] = entry(limit, "misurato")
+            out["degraded"] = entry(bool(transport_taglie - passate), "misurato")
+        deg = out["degraded"]["valore"]
+        out["degraded"] = bool(deg) if isinstance(deg, bool) else False
+        out["passi"] = passi
+        out["errori"] = errori
+        out["ladder_eseguita"] = bool(passi)
+        out["inizio"] = inizio
+        out["fine"] = fine
+        tps_fresco = (key_pre == key_post and "tps" in hw_post
+                      and hw_post.get("tps") != hw_pre.get("tps"))
+        out["timing"] = {"prefill_tps": out.pop("prefill_tps"),
+                         "floor": out.pop("floor"),
+                         "tps": out.pop("tps"),
+                         "tps_fresco": bool(tps_fresco),
+                         "sonda_timing": sonda}
+        return out
+
+    def _plan(self, c: _Call, n_ctx: Optional[int], ptoks: int) -> Dict[str, Any]:
         plan = plan_budget(n_ctx, ptoks, max_tokens=c.max_tokens, tps=self._hw().get("tps"),
-                           target_seconds=self.target_seconds)
+                           target_seconds=self.target_seconds, margin=self.ctx_margin)
         if (self.flavor == "openai" and c.max_tokens is None) or (not self.auto_max_tokens and c.max_tokens is None):
             plan["max_out"] = 0                       # let the server decide
         return plan
@@ -2431,7 +4195,7 @@ class LlamaCppClient:
             if pid is not None and not _pid_alive(pid):
                 return False
             try:
-                socket.create_connection((host, port), timeout=3.0).close()
+                socket.create_connection((host, port), timeout=PROBE_CONNECT_TIMEOUT_S).close()
                 return True
             except OSError:
                 return False
@@ -2494,6 +4258,11 @@ class LlamaCppClient:
             body["options"] = opts
         return body
     def _open(self, url: str, body: bytes, guard: _Guard) -> Tuple[Any, Any]:
+        # BUG6: ricontrolla prima di connect/request: base_url/api_key mutati
+        # dopo __init__ non devono inviare la chiave in chiaro. getattr:
+        # oggetti creati senza __init__ usano il default dichiarato (False).
+        _guard_http_api_key(url, getattr(self, "api_key", ""),
+                            getattr(self, "allow_insecure_http_api_key", False))
         p = urllib.parse.urlparse(url)
         https = p.scheme == "https"
         port = p.port or (443 if https else 80)
@@ -2531,9 +4300,14 @@ class LlamaCppClient:
                     on_partial(p["content"])
                 except Exception as exc:
                     log.debug("on_partial failed: %s", exc)
-        if p["think"] and turn.thinkchars < MAX_REASONING_CHARS:
-            turn.think.append(p["think"])
-            turn.thinkchars += len(p["think"])
+        if p["think"]:
+            # getattr: oggetti creati senza __init__ (sottoclassi/test) usano il default dichiarato.
+            cap = getattr(self, "max_reasoning_chars", MAX_REASONING_CHARS)
+            if cap is None or turn.thinkchars < cap:
+                turn.think.append(p["think"])
+                turn.thinkchars += len(p["think"])
+            else:
+                turn.think_dropped += len(p["think"])   # scarto dichiarato nel meta, mai silenzioso
         for d in p["calls"]:
             if isinstance(d, dict):
                 _merge_tool_delta(turn.calls, d)
@@ -2560,14 +4334,18 @@ class LlamaCppClient:
                     except ValueError:
                         continue
                     if isinstance(obj, dict) and obj.get("error"):
-                        raise ModelError("server reported an error: %s" % json.dumps(obj["error"])[:300], kind="server")
+                        raise ModelError("server reported an error: %s" % json.dumps(obj["error"])[:ERRORE_SERVER_CHARS], kind="server")
                     p = _extract_parts(obj)
                     self._feed(turn, p, on_partial)
                     if p["finish"]:
                         turn.finish, turn.completed = p["finish"], True
                         if guard.sock is not None:                # a closing usage chunk may follow; don't hang on it
-                            guard.sock.settimeout(5.0)
-                    if turn.chars > self.max_output_chars:
+                            guard.sock.settimeout(USAGE_CLOSE_TIMEOUT_S)
+                    cap_out = getattr(self, "max_output_chars", MAX_OUTPUT_CHARS)
+                    if cap_out is not None and turn.chars > cap_out:
+                        # finish resta "length" per compatibilita'; il motivo del taglio
+                        # e' dichiarato nel meta (output_chars_capped), non silenzioso.
+                        turn.output_capped = True
                         turn.finish, turn.completed = "length", True
                         break
             except socket.timeout:
@@ -2578,10 +4356,10 @@ class LlamaCppClient:
         guard.touch()
         obj = json.loads(raw.decode("utf-8", "replace"))
         if isinstance(obj, dict) and obj.get("error"):
-            raise ModelError("server reported an error: %s" % json.dumps(obj["error"])[:300], kind="server")
+            raise ModelError("server reported an error: %s" % json.dumps(obj["error"])[:ERRORE_SERVER_CHARS], kind="server")
         p = _extract_parts(obj)
         if not (p["content"] or p["think"] or p["calls"] or p["finish"]):
-            raise ModelError("unrecognised response: " + raw[:200].decode("utf-8", "replace"), kind="protocol")
+            raise ModelError("unrecognised response: " + raw[:ERRORE_PROTOCOLLO_CHARS].decode("utf-8", "replace"), kind="protocol")
         self._feed(turn, p, on_partial)
         turn.finish = p["finish"] or "stop"
         turn.completed = True
@@ -2599,10 +4377,21 @@ class LlamaCppClient:
             reasoning = (reasoning + "\n" + rtag).strip()
         tim = turn.timings or {}
         tps = 0.0
-        if isinstance(tim.get("predicted_per_second"), (int, float)) and tim["predicted_per_second"] > 0:
-            tps = float(tim["predicted_per_second"])
-        elif turn.events >= 6 and turn.first is not None and turn.last is not None and turn.last - turn.first > 0.2:
-            tps = (turn.events - 1) / (turn.last - turn.first)
+        tps_sorgente, tps_motivo = "assente", None
+        _pps = tim.get("predicted_per_second")
+        if isinstance(_pps, (int, float)) and _pps > 0:
+            tps, tps_sorgente = float(_pps), "server"
+        elif (turn.events >= VELOCITA_EVENTI_MIN and turn.first is not None and turn.last is not None
+              and turn.last - turn.first > VELOCITA_DURATA_MIN_S):
+            tps, tps_sorgente = (turn.events - 1) / (turn.last - turn.first), "eventi"
+        else:
+            # scarto dichiarato (punto07o): stesse condizioni di prima, motivo registrato
+            if turn.events < VELOCITA_EVENTI_MIN:
+                tps_motivo = "eventi %d < %d" % (turn.events, VELOCITA_EVENTI_MIN)
+            elif turn.first is None or turn.last is None:
+                tps_motivo = "primo/ultimo evento assenti"
+            else:
+                tps_motivo = "durata %.3fs <= %gs" % (turn.last - turn.first, VELOCITA_DURATA_MIN_S)
         pred_n = tim.get("predicted_n")
         tokens = turn.tokens
         if tokens is None:                      # non-streaming: events would be 1
@@ -2611,7 +4400,13 @@ class LlamaCppClient:
         r = ChatReply(answer, reasoning, _finalize_tool_calls(turn.calls), turn.finish or "stop",
                       ttft, tps, int(tokens))
         r.meta["thinking_truncated"] = trunc
-        r.meta["raw_start"] = raw[:200]
+        r.meta["raw_start"] = raw[:RAW_START_CHARS]
+        if turn.think_dropped > 0:
+            r.meta["reasoning_chars_dropped"] = turn.think_dropped
+            r.meta["max_reasoning_chars"] = getattr(self, "max_reasoning_chars", MAX_REASONING_CHARS)
+        if turn.output_capped:
+            r.meta["output_chars_capped"] = True
+            r.meta["max_output_chars"] = getattr(self, "max_output_chars", MAX_OUTPUT_CHARS)
         prompt_n = tim.get("prompt_n")
         prompt_total = tim.get("prompt_total") or prompt_n
         if isinstance(prompt_total, int) and prompt_total > 0:
@@ -2620,27 +4415,60 @@ class LlamaCppClient:
             r.meta["cache_n"] = tim["cache_n"]
         if self.flavor != "openai":
             pf = None
-            if (isinstance(tim.get("prompt_per_second"), (int, float)) and (tim.get("prompt_n") or 0) >= 64
-                    and (tim.get("prompt_ms") or 0) >= 200):
-                pf = float(tim["prompt_per_second"])
+            pf_sorgente, pf_motivo = "assente", None
+            pf_obs: Optional[float] = None
+            pf_soglie: Optional[Dict[str, Any]] = None
+            _pn = tim.get("prompt_n") or 0
+            _pms = tim.get("prompt_ms") or 0
+            if not isinstance(tim.get("prompt_per_second"), (int, float)):
+                pf_motivo = "prompt_per_second assente o non numerico"
+            elif _pn < PREFILL_PROMPT_MIN:
+                pf_motivo = "prompt_n %s < %d" % (_pn, PREFILL_PROMPT_MIN)
+            elif _pms < PREFILL_MS_MIN:
+                pf_motivo = "prompt_ms %s < %d" % (_pms, PREFILL_MS_MIN)
+            else:
+                pf, pf_sorgente = float(tim["prompt_per_second"]), "server"
             if tps > 0 or pf:
                 profile_update(self._hw_key(), tps=tps or None, prefill_tps=pf, persist=self.persist_profile)
             # No timings from this server (Kobold, Ollama): derive prefill from TTFT.
             # Pessimistic merge, because a KV-cache hit gives prompt_n with ttft ~ 0.
-            if (pf is None and isinstance(prompt_n, int) and prompt_n >= 64 and ttft >= 0.5
-                    and not self._hw().get("prefill_id")):
-                obs = prompt_n / ttft
-                r.meta["prefill_observed"] = round(obs, 2)
-                # A KV-cache hit reports the full prompt_n with a near-zero TTFT.
-                # The pessimistic merge handles it only if we already know a value,
-                # so also cap it: prefill cannot be 25x faster than generation on
-                # the same hardware. Rejecting a good sample is harmless (we fall
-                # back to the cautious default); accepting a cache hit would make
-                # the watchdog abort requests that are still alive.
-                gen_ref = tps or self._hw().get("tps") or 2.0
-                if 0.05 <= obs <= max(30.0, gen_ref * 25.0):
-                    profile_update(self._hw_key(), prefill_tps=obs, persist=self.persist_profile,
-                                   pessimistic=True)
+            if pf is None:
+                if not isinstance(prompt_n, int):
+                    pf_motivo = "prompt_n assente o non intero"
+                elif prompt_n < PREFILL_PROMPT_MIN:
+                    pf_motivo = "prompt_n %d < %d" % (prompt_n, PREFILL_PROMPT_MIN)
+                elif ttft < PREFILL_TTFT_MIN_S:
+                    pf_motivo = "ttft %.3fs < %gs (possibile cache hit)" % (ttft, PREFILL_TTFT_MIN_S)
+                elif self._hw().get("prefill_id"):
+                    pf_motivo = "prefill_id gia' noto: nessuna derivazione da TTFT"
+                else:
+                    obs = prompt_n / ttft
+                    pf_obs = obs
+                    r.meta["prefill_observed"] = round(obs, 2)
+                    # A KV-cache hit reports the full prompt_n with a near-zero TTFT.
+                    # The pessimistic merge handles it only if we already know a value,
+                    # so also cap it: prefill cannot be 25x faster than generation on
+                    # the same hardware. Rejecting a good sample is harmless (we fall
+                    # back to the cautious default); accepting a cache hit would make
+                    # the watchdog abort requests that are still alive.
+                    gen_ref = tps or self._hw().get("tps") or GEN_FALLBACK_TPS
+                    obs_max = max(PREFILL_OBS_MAX_MIN, gen_ref * PREFILL_OBS_MAX_FATTORE_GEN)
+                    pf_soglie = {"prompt_min": PREFILL_PROMPT_MIN, "ttft_min_s": PREFILL_TTFT_MIN_S,
+                                 "obs_min": PREFILL_OBS_MIN, "obs_max": obs_max,
+                                 "obs_max_min": PREFILL_OBS_MAX_MIN,
+                                 "fattore_gen": PREFILL_OBS_MAX_FATTORE_GEN, "gen_ref": gen_ref}
+                    if PREFILL_OBS_MIN <= obs <= obs_max:
+                        pf, pf_sorgente, pf_motivo = obs, "ttft", None
+                        profile_update(self._hw_key(), prefill_tps=obs, persist=self.persist_profile,
+                                       pessimistic=True)
+                    else:
+                        pf_motivo = ("obs %.3f fuori da [%g, %g] (gen_ref %g: politica dichiarata, non misura)"
+                                     % (obs, PREFILL_OBS_MIN, obs_max, gen_ref))
+            r.meta["apprendimento_velocita"] = {
+                "tps": {"valore": tps if tps > 0 else None, "sorgente": tps_sorgente, "motivo_scarto": tps_motivo},
+                "prefill": {"valore": pf, "sorgente": pf_sorgente, "osservato": pf_obs,
+                            "motivo_scarto": pf_motivo, "soglie": pf_soglie},
+            }
             # beta0 invariant addend: fixed per-call cost, kept on disk so the
             # batching equation is derived per hardware, never tuned on one.
             _pf_ref = pf or self._hw().get("prefill_tps") or 0
@@ -2657,10 +4485,19 @@ class LlamaCppClient:
         # Derive the patience from the measured prefill speed (only ever raised; an explicitly
         # configured idle_limit is always respected).
         idle = self.idle_limit
+        rate: Any = None
+        cap_s: Optional[float] = None
+        sorgente_idle = "configurato"
         if idle == type(self).idle_limit:
             rate = self._hw().get("prefill_tps") or 0
             if rate > 0:
-                idle = max(idle, min(900.0, 1.5 * ptoks / rate))
+                cap_s = WATCHDOG_IDLE_MAX_S
+                derivato = max(idle, min(WATCHDOG_IDLE_MAX_S, WATCHDOG_IDLE_FATTORE * ptoks / rate))
+                if derivato > idle:
+                    sorgente_idle = "derivato_prefill"
+                idle = derivato
+        self.ultimo_watchdog = {"idle_s": idle, "sorgente": sorgente_idle,
+                                "rate": rate, "ptoks": ptoks, "cap_s": cap_s}
         guard = _Guard(self._deadline(c, ptoks, max_out), idle, self.watchdog_interval,
                        self._probe(), self.max_failures)
         turn, conn = _Turn(), None
@@ -2670,7 +4507,7 @@ class LlamaCppClient:
             conn, resp = self._open(url, body, guard)
             guard.touch()
             if resp.status >= 400:
-                raise _HTTPFail(resp.status, resp.read(2000).decode("utf-8", "replace"))
+                raise _HTTPFail(resp.status, resp.read(HTTP_ERROR_BODY_CHARS).decode("utf-8", "replace"))
             self._read(conn, resp, turn, guard, c, on_partial)
         except _HTTPFail:
             raise
@@ -2727,7 +4564,7 @@ class LlamaCppClient:
             info.setdefault("model", self._model_seen or "unknown")
             info.update({"n_ctx": best, "type": _classify(best), "detected": True,
                          "source": "server_error", "base_url": base})
-            _MODEL_CACHE[base] = (time.monotonic() + _MODEL_TTL, info)
+            _MODEL_CACHE[base] = (time.monotonic() + MODEL_CACHE_TTL_S, info)
         log.warning("context window learned from the server error: %d tokens", best)
         return best
 
@@ -2762,7 +4599,7 @@ class LlamaCppClient:
                     learned = self._harvest_n_ctx(exc.body)   # also from 5xx: the body
                     if learned:                               # is often the only place
                         extra = " [context window learned: %d tokens; retry will use it]" % learned
-                    raise ModelError("server answered HTTP %d at %s: %s%s" % (exc.status, url, exc.body[:300], extra),
+                    raise ModelError("server answered HTTP %d at %s: %s%s" % (exc.status, url, exc.body[:ERRORE_HTTP_CHARS], extra),
                                      kind=kind) from exc
                 self._url_ok = url
                 try:
@@ -2776,7 +4613,7 @@ class LlamaCppClient:
         raise ModelError("no chat endpoint found (HTTP 404 on: %s)" % ", ".join(self._chat_urls()), kind="http")
 
     # -- generation logic ----------------------------------------------------
-    def _generate(self, c: _Call, msgs: List[Dict[str, Any]], n_ctx: int, tools_tokens: int,
+    def _generate(self, c: _Call, msgs: List[Dict[str, Any]], n_ctx: Optional[int], tools_tokens: int,
                   tool_choice: Any, meta: Dict[str, Any]) -> ChatReply:
         ptoks = self._prompt_tokens(msgs, tools_tokens)
         plan = self._plan(c, n_ctx, ptoks)
@@ -2788,14 +4625,16 @@ class LlamaCppClient:
             return reply
         # (a) the budget was eaten by reasoning: nothing to show -> retry once, thinking off, more room
         if not reply.text and not reply.tool_calls and reply.finish_reason == "length":
-            out = max(0, plan["free"])
+            # free None (n_ctx sconosciuto, punto07f): niente spazio inventato,
+            # il retry thinking-off tiene il budget dichiarato (max_out).
+            out = max(0, plan["free"]) if plan["free"] is not None else plan["max_out"]
             if out > plan["max_out"] or c.thinking is not False:
                 log.warning("reasoning used the whole budget (%d tokens): retrying with thinking off", plan["max_out"])
                 meta["thinking_retry"] = True
                 reply = self._turn_once(c, msgs, out, False, tool_choice, c.on_partial, ptoks, c.tools)
         # (b) a tool call cut in the middle of its JSON arguments: retry with a bigger budget
         elif reply.tool_calls and reply.finish_reason == "length" and not _args_valid(reply.tool_calls):
-            out = max(0, plan["free"])
+            out = max(0, plan["free"]) if plan["free"] is not None else 0
             if out > plan["max_out"]:
                 log.warning("tool call truncated: retrying with %d tokens", out)
                 meta["tool_retry"] = True
@@ -2806,7 +4645,7 @@ class LlamaCppClient:
         return reply
 
     def _continuation_base(self, c: _Call, msgs: List[Dict[str, Any]], first: ChatReply,
-                           n_ctx: int) -> Tuple[List[Dict[str, Any]], str]:
+                           n_ctx: Optional[int], meta: Optional[Dict[str, Any]] = None) -> Tuple[List[Dict[str, Any]], str]:
         """Which messages a continuation turn re-sends in front of the assistant tail.
 
         full  : the original messages (the server KV cache makes this cheap when it works).
@@ -2815,6 +4654,10 @@ class LlamaCppClient:
                 continuation turn costs minutes.
         auto  : light only when the prompt is big AND neither a cache hit nor a fast prefill
                 makes re-sending it cheap.
+
+        Le soglie cheap sono POLITICA dichiarata (punto07p 4.3), non una misura;
+        con ``meta`` la decisione e' dichiarata in ``meta["continuation_cheap"]``
+        (soglie usate + motivo cheap/non-cheap), senza cambiare percorso.
         """
         mode = c.continuation_context
         if mode == "full":
@@ -2822,18 +4665,40 @@ class LlamaCppClient:
         if mode == "auto":
             ptoks = self._prompt_tokens(msgs)
             pf = self._hw().get("prefill_tps")
-            cheap = (ptoks <= 1500 or (first.meta.get("cache_n") or 0) > 0
-                     or (pf is not None and ptoks / pf <= 15.0))
+            cache_n = first.meta.get("cache_n") or 0
+            prefill_s = (ptoks / pf) if pf is not None else None
+            cheap = (ptoks <= CONTINUAZIONE_PROMPT_CHEAP or cache_n > 0
+                     or (prefill_s is not None and prefill_s <= CONTINUAZIONE_PREFILL_CHEAP_S))
+            if meta is not None:
+                if ptoks <= CONTINUAZIONE_PROMPT_CHEAP:
+                    motivo = "prompt<=%d token" % CONTINUAZIONE_PROMPT_CHEAP
+                elif cache_n > 0:
+                    motivo = "cache hit"
+                elif cheap:
+                    motivo = "prefill<=%.1fs" % CONTINUAZIONE_PREFILL_CHEAP_S
+                else:
+                    motivo = "prompt grande, niente cache hit, prefill lento o non misurato"
+                meta["continuation_cheap"] = {
+                    "cheap": bool(cheap), "motivo": motivo,
+                    "prompt_tokens": ptoks, "cache_n": cache_n, "prefill_s": prefill_s,
+                    "soglie": {"prompt_cheap": CONTINUAZIONE_PROMPT_CHEAP,
+                               "prefill_cheap_s": CONTINUAZIONE_PREFILL_CHEAP_S},
+                    "sorgente": "politica_dichiarata"}
             if cheap:
                 return msgs, "full"
         users = [m for m in msgs if m.get("role") == "user"]
         if not users:
             return msgs, "full"
+        if n_ctx is None:
+            # Finestra sconosciuta (punto07f): il taglio light non e' dimensionabile,
+            # si rimanda tutto (full); nessuna frazione di un numero inventato.
+            return msgs, "full"
         sys_msgs = [m for m in msgs if m.get("role") == "system"]
         # Budget from what is actually left, not a fraction of the window:
         # usable minus the system turns we re-send, minus the generation we
         # must leave room for, minus the continuation instruction.
-        room = (int(n_ctx * CTX_MARGIN) - self._prompt_tokens(sys_msgs)
+        room = (finestra_utilizzabile(n_ctx, frazione_politica=self.ctx_margin)["usable"]
+                - self._prompt_tokens(sys_msgs)
                 - int(c.max_tokens or 0)
                 - self._prompt_tokens([{"role": "user", "content": self.continue_prompt}]))
         cap = max(0, int(room * (self._hw().get("cpt") or _cpt("text"))))
@@ -2846,16 +4711,34 @@ class LlamaCppClient:
             text = text[:half] + mark + (text[len(text) - half:] if half else "")
         return sys_msgs + [{"role": "user", "content": text}], "light"
 
-    def _continue(self, c: _Call, msgs: List[Dict[str, Any]], first: ChatReply, n_ctx: int,
+    def _continue(self, c: _Call, msgs: List[Dict[str, Any]], first: ChatReply, n_ctx: Optional[int],
                   tools_tokens: int, meta: Dict[str, Any]) -> ChatReply:
-        """Finish a truncated answer. Only the incomplete tail is trimmed and regenerated."""
+        """Finish a truncated answer. Only the incomplete tail is trimmed and regenerated.
+
+        n_ctx sconosciuto (punto07f): la continuazione non e' verificabile contro
+        una finestra; stop dichiarato "n_ctx sconosciuto", la prima risposta resta.
+        """
         acc, tokens, turns, stall = first.text, first.tokens, 1, 0
         cur, reasoning = first, first.reasoning
         c2 = replace(c, tools=None, tool_choice=None)
-        usable = int(n_ctx * CTX_MARGIN)
-        base_msgs, mode = self._continuation_base(c, msgs, first, n_ctx)
+        usable = finestra_utilizzabile(n_ctx, frazione_politica=self.ctx_margin)["usable"]
+        base_msgs, mode = self._continuation_base(c, msgs, first, n_ctx, meta)
         meta["continuation_context"] = mode
-        while cur.finish_reason == "length" and turns < c.max_turns and tokens < c.max_total_tokens:
+        # Politica sempre dichiarata (anche con n_ctx sconosciuto): None = nessun cap.
+        meta["continuation_policy"] = {"max_total_tokens": c.max_total_tokens,
+                                       "max_turns": c.max_turns,
+                                       "sorgente": "politica_dichiarata"}
+        # Soglie restart/stall: politica dichiarata (punto07p 4.4), non misura.
+        meta["continuation_soglie"] = {"prefisso_char": CONTINUAZIONE_PREFISSO_CHAR,
+                                       "acc_min_char": CONTINUAZIONE_ACC_MIN_CHAR,
+                                       "stall_char": CONTINUAZIONE_STALL_CHAR,
+                                       "stall_volte": CONTINUAZIONE_STALL_VOLTE,
+                                       "sorgente": "politica_dichiarata"}
+        if usable is None:
+            meta["continuation_stopped"] = "n_ctx sconosciuto"
+        while (usable is not None and cur.finish_reason == "length"
+               and (c.max_turns is None or turns < c.max_turns)
+               and (c.max_total_tokens is None or tokens < c.max_total_tokens)):
             # Never drop more than one generation can rebuild: the budget
             # we are about to ask for, in chars, not a guessed 240.
             trimmed = _trim_tail(acc, int((c2.max_tokens or 0)
@@ -2883,7 +4766,7 @@ class LlamaCppClient:
                                       {"role": "user", "content": self.continue_prompt}]
             cptoks = self._prompt_tokens(cont_msgs)
             plan = self._plan(c2, n_ctx, cptoks)
-            if not plan["fits"]:
+            if plan["fits"] is False:
                 meta["continuation_stopped"] = "context"
                 break
             hb = _Holdback(c.on_partial, trimmed) if c.on_partial else None
@@ -2902,7 +4785,8 @@ class LlamaCppClient:
                 log.warning("a continuation turn had its prompt cut: stopping")
                 break
             new = nxt.text
-            if len(new) >= 60 and len(acc) >= 120 and new.lstrip()[:60] == acc.lstrip()[:60]:
+            if (len(new) >= CONTINUAZIONE_PREFISSO_CHAR and len(acc) >= CONTINUAZIONE_ACC_MIN_CHAR
+                    and new.lstrip()[:CONTINUAZIONE_PREFISSO_CHAR] == acc.lstrip()[:CONTINUAZIONE_PREFISSO_CHAR]):
                 meta["continuation_stopped"] = "restart"        # the model started over: keep what we have
                 break
             piece = _stitch(trimmed, new)
@@ -2910,13 +4794,22 @@ class LlamaCppClient:
             tokens += nxt.tokens
             reasoning = (reasoning + "\n" + nxt.reasoning).strip() if nxt.reasoning else reasoning
             cur, turns = nxt, turns + 1
-            stall = stall + 1 if len(piece.strip()) < 8 else 0
-            if stall >= 2:
+            stall = stall + 1 if len(piece.strip()) < CONTINUAZIONE_STALL_CHAR else 0
+            if stall >= CONTINUAZIONE_STALL_VOLTE:
                 meta["continuation_stopped"] = "stalled"
                 break
         meta["turns"] = turns
+        meta["continuation_stall"] = stall   # conteggio finale dichiarato (punto07p 4.4)
         if cur.finish_reason == "length":
             meta["truncated"] = True
+            # Uscita per cap raggiunto: se entrambi i limiti sono raggiunti vince
+            # "max_turns" (il turno e' il limite esterno del loop). Mai sovrascrivere
+            # un motivo gia' dichiarato (context/restart/stalled/n_ctx sconosciuto).
+            if "continuation_stopped" not in meta:
+                if c.max_turns is not None and turns >= c.max_turns:
+                    meta["continuation_stopped"] = "max_turns"
+                elif c.max_total_tokens is not None and tokens >= c.max_total_tokens:
+                    meta["continuation_stopped"] = "max_total_tokens"
         out = ChatReply(acc, reasoning, first.tool_calls, cur.finish_reason, first.ttft, cur.tps or first.tps, tokens)
         out.meta.update(first.meta)
         if meta.get("prompt_truncated"):
@@ -2924,7 +4817,7 @@ class LlamaCppClient:
         return out
 
     def _ensure_action(self, c: _Call, msgs: List[Dict[str, Any]], reply: ChatReply, force_action: bool,
-                       validator: Optional[Callable[[ChatReply], bool]], retries: int, n_ctx: int,
+                       validator: Optional[Callable[[ChatReply], bool]], retries: int, n_ctx: Optional[int],
                        tools_tokens: int, meta: Dict[str, Any]) -> ChatReply:
         if meta.get("rami_stopped"):
             return reply   # a deliberate final answer: do not nudge back to tools
@@ -2959,7 +4852,7 @@ class LlamaCppClient:
             nudge.append({"role": "user", "content": self.act_nudge})
             ptoks = self._prompt_tokens(nudge, tools_tokens)
             plan = self._plan(c, n_ctx, ptoks)
-            if not plan["fits"]:
+            if plan["fits"] is False:
                 break
             try:
                 r2 = self._turn_once(c, nudge, plan["max_out"], False, "required" if c.tools else None,
@@ -2980,17 +4873,84 @@ class LlamaCppClient:
     # -- message reduction (prompt larger than the context) -------------------
     def _simple_completion(self, prompt: str, system: str, max_tokens: int) -> str:
         c = _Call([{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-                  temperature=0.0, max_tokens=max_tokens, continua=False, stream=False)
+                  temperature=TEMPERATURA_ESTRAZIONE, max_tokens=max_tokens, continua=False, stream=False)
         ptoks = self._prompt_tokens(c.msgs)
         return self._turn_once(c, c.msgs, max_tokens, False, None, None, ptoks, None).text.strip()
 
     def _llm_extract(self, piece: str, question: str, per_tokens: int) -> str:
-        prompt = self.extract_prompt.format(question=question[:500], a="<<<DATA>>>", b="<<<END>>>",
+        """Estrazione LLM di un pezzo (punto07p 4.6).
+
+        Budget output: richiesto = per_tokens + self.estrazione_margine_token
+        (None nel costruttore = costante storica ESTRAZIONE_OUTPUT_MARGINE_TOKEN,
+        politica dichiarata non misura). ESTRAZIONE_OUTPUT_MAX_TOKEN e' None:
+        nessun tetto universale, il limite e' solo lo spazio reale. Con n_ctx
+        noto senza network (self.n_ctx, altrimenti cache _MODEL_CACHE come il
+        profilo grezzo) plan_budget decide out_cap e dichiara crushed/free/
+        usable; con n_ctx sconosciuto out_cap = richiesto, budget_verificato
+        False, nessun numero inventato. Evidenza in ``self.ultima_estrazione``.
+
+        Domanda e ritorno sono tagliati DICHIARATI, mai in silenzio: i caratteri
+        scartati sono contati in ``self.ultima_estrazione`` (cpt usato, sorgente,
+        caratteri tagliati) e il taglio domanda e' anche loggato. Il taglio del
+        ritorno usa il cpt MISURATO del profilo se presente/valido (grezzo
+        tenuto, stessa regola 07b), altrimenti il fallback dichiarato
+        ``_cpt("text")`` (3.2): una politica, non una misura.
+        """
+        if not isinstance(per_tokens, int) or isinstance(per_tokens, bool) or per_tokens <= 0:
+            raise ValueError("per_tokens deve essere un intero > 0 (bool rifiutato): %r" % (per_tokens,))
+        q = question[:ESTRAZIONE_DOMANDA_MAX_CHAR]
+        scartati = len(question) - len(q)
+        if scartati:
+            log.warning("estrazione: domanda tagliata a %d char, %d scartati (dichiarati)",
+                        ESTRAZIONE_DOMANDA_MAX_CHAR, scartati)
+        prompt = self.extract_prompt.format(question=q, a="<<<DATA>>>", b="<<<END>>>",
                                             text=piece.replace("<<<", "< < <"))
-        out = self._simple_completion(prompt, "You extract context. Be concise.", min(400, per_tokens + 40))
+        richiesto = per_tokens + self.estrazione_margine_token
+        # Stessi msgs di _simple_completion: il budget si misura sul prompt reale.
+        msgs = [{"role": "system", "content": "You extract context. Be concise."},
+                {"role": "user", "content": prompt}]
+        prompt_tokens = self._prompt_tokens(msgs)
+        n_ctx: Optional[int] = int(self.n_ctx) if self.n_ctx else None
+        if n_ctx is None:
+            with _MODEL_LOCK:
+                hit = _MODEL_CACHE.get(self.base_url)
+            if hit and hit[1].get("n_ctx") is not None:
+                n_ctx = int(hit[1]["n_ctx"])
+        if n_ctx is not None:
+            plan = plan_budget(n_ctx, prompt_tokens, max_tokens=richiesto, margin=self.ctx_margin)
+            out_cap = plan["max_out"]
+            budget_verificato, output_crushed = True, plan["crushed"]
+            spazio_libero, usable = plan["free"], plan["usable"]
+        else:
+            out_cap = richiesto
+            budget_verificato, output_crushed = False, False
+            spazio_libero = usable = None
+        out = self._simple_completion(prompt, "You extract context. Be concise.", out_cap)
+        _c = self._hw().get("cpt")
+        if _c and float(_c) > 0:
+            cpt, sorgente = float(_c), "misurato"
+        else:
+            cpt, sorgente = _cpt("text"), "fallback_dichiarato"
+        cap = int(per_tokens * cpt)
+        ev: Dict[str, Any] = {"cpt": cpt, "cpt_sorgente": sorgente, "per_token": per_tokens,
+                              "cap_char": cap, "output_max_token": out_cap,
+                              "output_richiesto_token": richiesto,
+                              "margine_token": self.estrazione_margine_token,
+                              "margine_sorgente": self._estrazione_margine_sorgente,
+                              "budget_verificato": budget_verificato,
+                              "output_crushed": output_crushed,
+                              "spazio_libero_token": spazio_libero,
+                              "usable_token": usable,
+                              "prompt_token": prompt_tokens,
+                              "domanda_char": len(question), "domanda_scartati": scartati}
         if out.strip(" .\n").upper() == "NONE":
+            ev.update(esito="NONE", caratteri_tagliati=0)
+            self.ultima_estrazione = ev
             return ""
-        return out[: int(per_tokens * 3.2)]
+        ev.update(esito="tagliato" if len(out) > cap else "intero",
+                  caratteri_tagliati=max(0, len(out) - cap))
+        self.ultima_estrazione = ev
+        return out[:cap]
 
     def _coverage_reduce(self, original, target, q):
         """Lossless fallback: verbatim sections carrying technical markers/specs,
@@ -3013,55 +4973,168 @@ class LlamaCppClient:
                 out.append(b); used += t
         return "\n".join(out)
 
-    def _reduce_text(self, text: str, question: str, target: int) -> str:
-        original = text
-        text = _dedup_sentences(text)
-        use_llm = self.auto_reduce_mode != "local"
-        for _round in range(3):
-            if estimate_tokens(text) <= target:
-                return text
-            cov = self._coverage_reduce(original, target, question)
-            _conds = [c.strip() for c in re.findall(r'\|\s*([^)]+)\)', question or "")]
-            if cov and _conds and all(c in cov for c in _conds):
-                return cov
-            _c = self._hw().get("cpt") or _cpt("text")
-            piece_tok = max(1, target // 2)   # at least two pieces; floor 1 is a guard, not a tuned size
-            pieces = [p.text for p in split_text(text, "text", max_tokens=piece_tok, max_chars=int(piece_tok * _c),
-                                                 min_chars=max(10, int(piece_tok * _c * 0.2)), overlap=0)]
-            per = target // max(1, len(pieces))
-            if per < 1:
-                # Too many pieces for the budget: select globally, not confetti.
-                text = extract_local(text, question, target, _c)
+    def _reduce_text(self, text: str, question: str, target: int,
+                     meta: Optional[Dict[str, Any]] = None) -> str:
+        """Riduzione a budget (punto07p 4.5): soglie = politica dichiarata, non misura.
+
+        Tetto ferro rimosso: ``reduce_llm_max_pieces=None`` = nessun cap
+        universale; un max_pezzi esplicito del chiamante vince sempre, anche
+        senza tps. Altrimenti la rotta llm/locale segue il budget tempo
+        (chiamante > target_seconds > costante RIDUZIONE_BUDGET_TEMPO_S)
+        confrontato con il tempo stimato del giro (input/prefill + output/tps);
+        tps assente = misura mancante dichiarata, estrazione locale.
+        L'evidenza e' additiva: ``info["decisioni"]`` (una per giro con split,
+        con addendi input/output/overhead e sorgenti), ``self.ultima_riduzione``
+        e, se ``meta`` e' passato, ``meta["riduzione"]``.
+        """
+        # Attributi mutabili dopo init: stessa validazione del costruttore.
+        max_pezzi = self.reduce_llm_max_pieces
+        if max_pezzi is not None and (not isinstance(max_pezzi, int)
+                                      or isinstance(max_pezzi, bool) or max_pezzi <= 0):
+            raise ValueError("reduce_llm_max_pieces deve essere None (nessun cap) o un intero > 0 "
+                             "(bool rifiutato): %r" % (max_pezzi,))
+        per_min = self.riduzione_per_min_token
+        if per_min is None:
+            per_min = RIDUZIONE_PER_MIN_TOKEN
+        elif not isinstance(per_min, int) or isinstance(per_min, bool) or per_min < 1:
+            raise ValueError("riduzione_per_min_token deve essere None (costante storica) o un intero >= 1 "
+                             "(bool rifiutato): %r" % (per_min,))
+        budget = self.riduzione_budget_tempo_s
+        if not _num_finito(budget) or budget <= 0:
+            raise ValueError("riduzione_budget_tempo_s deve essere un numero finito > 0 "
+                             "(bool/NaN/inf rifiutati): %r" % (budget,))
+        info: Dict[str, Any] = {
+            "soglie": {"max_pezzi": max_pezzi,
+                       "per_min_token": per_min,
+                       "budget_tempo_s": budget,
+                       "max_giri": RIDUZIONE_MAX_GIRI,
+                       "pezzo_divisore": RIDUZIONE_PEZZO_DIVISORE,
+                       "min_char": RIDUZIONE_MIN_CHAR,
+                       "min_frazione": RIDUZIONE_MIN_FRAZIONE},
+            "giri": 0, "pezzi": 0, "per_token": None, "llm": False,
+            "motivo": "", "sorgente": "politica_dichiarata",
+            "decisioni": [], "tps": None, "prefill_tps": None,
+            "budget_tempo_s": budget,
+            "budget_tempo_sorgente": self._riduzione_budget_sorgente,
+            "tempo_stimato_s": None}
+        try:
+            original = text
+            text = _dedup_sentences(text)
+            use_llm = self.auto_reduce_mode != "local"
+            for _round in range(RIDUZIONE_MAX_GIRI):
+                info["giri"] = _round + 1
+                if estimate_tokens(text) <= target:
+                    info["motivo"] = "budget gia' entro target"
+                    return text
+                cov = self._coverage_reduce(original, target, question)
+                _conds = [c.strip() for c in re.findall(r'\|\s*([^)]+)\)', question or "")]
+                if cov and _conds and all(c in cov for c in _conds):
+                    info["motivo"] = "copertura verbatim con condizioni"
+                    return cov
+                hw = self._hw()
+                _c = hw.get("cpt") or _cpt("text")
+                piece_tok = max(1, target // RIDUZIONE_PEZZO_DIVISORE)   # at least two pieces; floor 1 is a guard, not a tuned size
+                pieces = [p.text for p in split_text(text, "text", max_tokens=piece_tok, max_chars=int(piece_tok * _c),
+                                                     min_chars=max(RIDUZIONE_MIN_CHAR, int(piece_tok * _c * RIDUZIONE_MIN_FRAZIONE)), overlap=0)]
+                per = target // max(1, len(pieces))
+                info["pezzi"], info["per_token"] = len(pieces), per
+                # Stima tempo del giro (politica dichiarata, non misura):
+                # input/prefill + output/tps; senza tps la stima e' None.
+                _tps = hw.get("tps")
+                tps = float(_tps) if _num_finito(_tps) and _tps > 0 else None
+                _pre = hw.get("prefill_tps")
+                if _num_finito(_pre) and _pre > 0:
+                    prefill, prefill_src = float(_pre), "misurato"
+                elif tps is not None:
+                    prefill = max(tps * TIMEOUT_PREFILL_FATTORE_GEN, TIMEOUT_PREFILL_MIN)
+                    prefill_src = "derivato_da_gen"
+                else:
+                    prefill, prefill_src = None, None
+                _ovh = hw.get("msg_overhead")
+                overhead = float(_ovh) if _num_finito(_ovh) and _ovh >= 0 else OVERHEAD_MESSAGGIO_FALLBACK
+                overhead_pezzo_token = (estimate_tokens(self.extract_prompt)
+                                        + estimate_tokens(question) + overhead)
+                input_token = estimate_tokens(text) + len(pieces) * overhead_pezzo_token
+                output_token = len(pieces) * (per + self.estrazione_margine_token)
+                tempo = (input_token / prefill + output_token / tps
+                         if tps is not None and prefill is not None else None)
+                # Rotta: disattivato > per_min > max_pezzi esplicito (vince
+                # anche senza tps) > tps assente > budget tempo.
+                if per < 1:
+                    llm, motivo = False, "per<1: selezione globale extract_local/copertura"
+                elif not use_llm:
+                    llm, motivo = False, "locale: llm disattivato (modalita' local o errore modello)"
+                elif per < per_min:
+                    llm, motivo = False, "locale: per<%d token" % per_min
+                elif max_pezzi is not None and len(pieces) > max_pezzi:
+                    llm, motivo = False, "locale: pezzi>%d" % max_pezzi
+                elif max_pezzi is not None:
+                    llm, motivo = True, "llm: max_pezzi esplicito"
+                elif tps is None:
+                    llm, motivo = False, "locale: tps assente, misura mancante dichiarata"
+                elif tempo > budget:
+                    llm, motivo = False, "locale: tempo stimato %.1f s > budget tempo %.1f s" % (tempo, budget)
+                else:
+                    llm, motivo = True, "llm: tempo stimato entro budget"
+                decisione = {"pezzi": len(pieces), "per_token": per, "llm": llm,
+                             "motivo": motivo, "tps": tps, "prefill_tps": prefill,
+                             "sorgenti": {"tps": "misurato" if tps is not None else "assente",
+                                          "prefill_tps": prefill_src,
+                                          "per_min_token": self._riduzione_per_min_sorgente,
+                                          "budget_tempo_s": self._riduzione_budget_sorgente},
+                             "budget_tempo_s": budget,
+                             "budget_tempo_sorgente": self._riduzione_budget_sorgente,
+                             "tempo_stimato_s": tempo, "max_pezzi": max_pezzi,
+                             "per_min_token": per_min,
+                             "input_token": input_token, "output_token": output_token,
+                             "overhead_pezzo_token": overhead_pezzo_token}
+                info["decisioni"].append(decisione)
+                info["llm"], info["motivo"] = llm, motivo
+                info["tps"], info["prefill_tps"] = tps, prefill
+                info["tempo_stimato_s"] = tempo
+                if per < 1:
+                    # Too many pieces for the budget: select globally, not confetti.
+                    text = extract_local(text, question, target, _c)
+                    if not text:
+                        keep = int(max(1, target) * _c)
+                        return self._coverage_reduce(original, target, question)
+                    if estimate_tokens(text) > target:
+                        keep = int(max(1, target) * _c)
+                        text = self._coverage_reduce(original, target, question)
+                    return text
+                outs: List[str] = []
+                for p in pieces:
+                    r: Optional[str] = None
+                    if llm:
+                        try:
+                            r = self._llm_extract(p, question, per)
+                        except ModelError as exc:
+                            log.warning("model extraction failed (%s): switching to local extraction", exc)
+                            llm = use_llm = False
+                            info["llm"] = False
+                            info["motivo"] = "locale: errore modello, switch dichiarato"
+                            decisione.update(llm=False, motivo=info["motivo"])
+                    if r is None:
+                        r = extract_local(p, question, per, _c)
+                    if r:
+                        outs.append(r)
+                text = "\n".join(outs)
                 if not text:
                     keep = int(max(1, target) * _c)
+                    log.warning("reduction produced nothing: keeping head and tail of the original")
+                    info["motivo"] = "riduzione vuota: copertura verbatim"
                     return self._coverage_reduce(original, target, question)
-                if estimate_tokens(text) > target:
-                    keep = int(max(1, target) * _c)
-                    text = self._coverage_reduce(original, target, question)
-                return text
-            llm = use_llm and len(pieces) <= self.reduce_llm_max_pieces and per >= 15
-            outs: List[str] = []
-            for p in pieces:
-                r: Optional[str] = None
-                if llm:
-                    try:
-                        r = self._llm_extract(p, question, per)
-                    except ModelError as exc:
-                        log.warning("model extraction failed (%s): switching to local extraction", exc)
-                        llm = use_llm = False
-                if r is None:
-                    r = extract_local(p, question, per, _c)
-                if r:
-                    outs.append(r)
-            text = "\n".join(outs)
-            if not text:
+            if estimate_tokens(text) > target:
                 keep = int(max(1, target) * _c)
-                log.warning("reduction produced nothing: keeping head and tail of the original")
-                return self._coverage_reduce(original, target, question)
-        if estimate_tokens(text) > target:
-            keep = int(max(1, target) * _c)
-            text = self._coverage_reduce(original, target, question)
-        return text
+                text = self._coverage_reduce(original, target, question)
+                info["motivo"] = "giri esauriti: copertura verbatim"
+            else:
+                info["motivo"] = info["motivo"] or "giri esauriti entro target"
+            return text
+        finally:
+            self.ultima_riduzione = info
+            if meta is not None:
+                meta["riduzione"] = info
 
     def _declare_ramo(self, c) -> bool:
         """Declare leggi_ramo once, by name. True if it was added.
@@ -3132,7 +5205,7 @@ class LlamaCppClient:
             return msgs
         from .rami import ensure_store, spill_messaggi
         ensure_store(self)
-        out = spill_messaggi(msgs, self._store, budget_cognitivo_chars=max(1, int(budget * min(self._hw().get("cpt") or _cpt("json"), _cpt("json")))))
+        out = spill_messaggi(msgs, self._store, budget_cognitivo_chars=max(1, int(budget * (self._hw().get("cpt") or _cpt("json")))))
         rami = [m["ramo"] for m in out if m.get("ramo")]
         if rami:
             meta["rami"] = rami
@@ -3168,7 +5241,7 @@ class LlamaCppClient:
         text = _as_text(msgs[big].get("content"))
         others = self._prompt_tokens([m for i, m in enumerate(msgs) if i != big])
         target = max(1, budget - others)
-        fallback_q = text[-600:]
+        fallback_q = text[-RIDUZIONE_CODA_CHAR:]
         if fused:
             head, _sep, body = text.partition("\n\n")
             if not _sep:
@@ -3183,20 +5256,25 @@ class LlamaCppClient:
             core, tail = body, "\n\n[REQUEST]\n" + head
         elif question:
             core, tail = text, "\n\nRequest: " + question
-        elif len(text) > 2000:
+        elif len(text) > RIDUZIONE_TESTO_SOGLIA_CHAR:
             # No explicit request: keep both ends; do not guess which one is the request.
+            # Soglia/coda: politica dichiarata (punto07p 4.7), evidenza additiva in meta.
             head_p, sep, _ = text.partition("\n\n")
             if sep and head_p:
-                tail = "\n\n[REQUEST]\n" + head_p + "\n\n[REQUEST]\n" + text[-600:]
-                fallback_q = head_p + "\n" + text[-600:]
+                tail = "\n\n[REQUEST]\n" + head_p + "\n\n[REQUEST]\n" + text[-RIDUZIONE_CODA_CHAR:]
+                fallback_q = head_p + "\n" + text[-RIDUZIONE_CODA_CHAR:]
             else:
-                tail = "\n\n[REQUEST]\n" + text[-600:]
-                fallback_q = text[-600:]
-            core = text[:-600]
+                tail = "\n\n[REQUEST]\n" + text[-RIDUZIONE_CODA_CHAR:]
+                fallback_q = text[-RIDUZIONE_CODA_CHAR:]
+            core = text[:-RIDUZIONE_CODA_CHAR]
+            meta["riduzione_senza_domanda"] = {
+                "soglia_char": RIDUZIONE_TESTO_SOGLIA_CHAR, "coda_char": RIDUZIONE_CODA_CHAR,
+                "testo_char": len(text), "testa_trovata": bool(sep and head_p),
+                "sorgente": "politica_dichiarata"}
         else:
             core, tail = text, ""
         q = head if fused else (question or fallback_q)
-        reduced = self._reduce_text(core, q, max(1, target - estimate_tokens(tail)))
+        reduced = self._reduce_text(core, q, max(1, target - estimate_tokens(tail)), meta)
         log.warning("prompt reduced: ~%d -> ~%d tokens", estimate_tokens(text), estimate_tokens(reduced + tail))
         meta["reduced"] = True
         out = [dict(m) for m in msgs]
@@ -3207,13 +5285,28 @@ class LlamaCppClient:
     def _spill(self, reply: ChatReply) -> None:
         """Write a long answer to disk so the caller can hold a path, not the text.
 
-        Opt-in: BOCCONCINI_SPILL_CHARS (absent or 0 = off), BOCCONCINI_SPILL_DIR.
+        Opt-in (punto07p 4.12): ``spill_chars=`` del costruttore e' politica
+        dichiarata, non una misura: None = env BOCCONCINI_SPILL_CHARS come oggi
+        (assente o 0 = off), 0 = off esplicito (vince anche con env impostata),
+        > 0 = soglia in caratteri. BOCCONCINI_SPILL_DIR sceglie la cartella.
+        Con soglia attiva o spill scattato, ``reply.meta["spill"]`` dichiara
+        soglia, sorgente ("chiamante"/"env") e caratteri: taglio/spill dichiarato,
+        mai silenzioso.
         Never raises: an I/O problem must not destroy an answer already produced.
         """
-        try:
-            limit = int(os.environ.get("BOCCONCINI_SPILL_CHARS") or 0)
-        except ValueError:
-            return
+        caller = getattr(self, "spill_chars", None)
+        if caller is not None:
+            limit = caller
+            sorgente = "off" if limit <= 0 else "chiamante"
+        else:
+            try:
+                limit = int(os.environ.get("BOCCONCINI_SPILL_CHARS") or 0)
+            except ValueError:
+                return
+            sorgente = "env" if limit > 0 else "off"
+        if limit > 0 and reply.text:
+            reply.meta["spill"] = {"soglia": limit, "sorgente": sorgente,
+                                   "caratteri": len(reply.text)}
         if limit <= 0 or not reply.text or len(reply.text) < limit:
             return
         try:
@@ -3224,7 +5317,7 @@ class LlamaCppClient:
                 prof = _profile_path()
                 folder = (prof.parent if prof is not None else Path.home() / ".cache" / "bocconcini") / "spill"
             folder.mkdir(parents=True, exist_ok=True)
-            tag = hashlib.blake2b(reply.text.encode("utf-8", "replace"), digest_size=4).hexdigest()
+            tag = hashlib.blake2b(reply.text.encode("utf-8", "replace"), digest_size=SPILL_DIGEST_BYTE).hexdigest()
             name = "spill_%s_%d_%s.txt" % (time.strftime("%Y%m%d_%H%M%S"), os.getpid(), tag)
             target, tmp = folder / name, folder / (name + ".tmp")
             tmp.write_text(reply.text, encoding="utf-8")
@@ -3269,7 +5362,10 @@ class LlamaCppClient:
             return None
         text = "\n\n".join(users)
         from .memory import matrioska_profile
-        profile = matrioska_profile(self)
+        profile = matrioska_profile(self, n_messages=len(msgs))
+        if not profile.get("fattibile", True):
+            log.warning("matrioska non fattibile: %s", profile.get("motivo", ""))
+            return None
         head, sep, body = text.partition("\n\n")
         if sep and body.strip() and estimate_tokens(head) <= profile["index_budget"]:
             instruction, document = head.strip(), body
@@ -3290,12 +5386,56 @@ class LlamaCppClient:
                 cost_model = None
             cost_model = cost_model or LeafCostModel()
             snap = read_memory_snapshot()
+            # Politica dichiarata (default), non nascosta: sta in plan.politica
+            # e in ram_meta. Degrado NON scelto qui: piano non fattibile =
+            # degradazione dichiarata sotto, mai silenziosa.
             plan = decide_execution_plan(prompt_tokens=ptoks, output_tokens=reserve, snapshot=snap, model=cost_model, config=PlannerConfig())
             ram_ratio = snap.mem_available_bytes / max(1, snap.mem_total_bytes)
-            text_ratio = min(1.0, ptoks / max(1, cog))
-            coeff = max(0.10, min(0.85, (profile["usable_budget"] - reserve) / max(1, profile["usable_budget"]) * (0.35 + 0.65 * ram_ratio) / (0.65 + 0.35 * text_ratio)))
-            ram_meta = {"ram_plan": plan.mode.value, "ram_parts": plan.num_parts, "ram_available": snap.mem_available_bytes, "ram_degraded": plan.degraded_mode, "leaf_coeff_dynamic": coeff, "ram_ratio": ram_ratio, "text_ratio": text_ratio, "cost_model_factor": cost_model.learned_factor, "cost_model_samples": cost_model.sample_count}
-            ram_leaf_cap = max(64, int(profile["usable_budget"] * coeff))
+            # Cap foglia da picco RAM/costo foglia veri, niente pesi fissi
+            # 0.35/0.65 e niente clamp coeff 0.10..0.85, niente minimo 64:
+            # peak(p) = (base + p*bppt + reserve*bpot) * factor * safety
+            # <= budget  =>  p_max risolto dalla formula dichiarata.
+            _den = cost_model.learned_factor * cost_model.safety_factor
+            if cost_model.bytes_per_prompt_token > 0 and _den > 0:
+                p_max_ram = int((plan.budget_bytes / _den
+                                 - cost_model.base_overhead_bytes
+                                 - reserve * cost_model.bytes_per_output_token)
+                                / cost_model.bytes_per_prompt_token)
+            else:
+                p_max_ram = None
+            if plan.fattibile and p_max_ram is not None and p_max_ram > 0:
+                ram_leaf_cap = min(profile["leaf_max_tokens"], p_max_ram)
+                ram_degradazione = None
+            else:
+                # Consumatore degrada DICHIARATO: foglia dal profilo finestra,
+                # motivo RAM in meta/log; nessuna invenzione di cap.
+                ram_leaf_cap = profile["leaf_max_tokens"]
+                ram_degradazione = (
+                    "piano RAM non fattibile: %s" % plan.motivo_non_fattibile
+                    if not plan.fattibile else
+                    "p_max_ram=%s non positivo/calcolabile" % p_max_ram)
+                log.warning("matrioska RAM degrado dichiarato: %s; leaf dal profilo=%s",
+                            ram_degradazione, ram_leaf_cap)
+            coeff = (ram_leaf_cap / profile["usable_budget"]
+                     if profile["usable_budget"] else None)
+            ram_meta = {"ram_plan": plan.mode.value, "ram_parts": plan.num_parts,
+                        "ram_available": snap.mem_available_bytes,
+                        "ram_degraded": plan.degraded_mode,
+                        "ram_fattibile": plan.fattibile,
+                        "ram_motivo_non_fattibile": plan.motivo_non_fattibile,
+                        "ram_degradazione_dichiarata": ram_degradazione,
+                        "ram_budget_bytes": plan.budget_bytes,
+                        "ram_politica": plan.politica,
+                        "ram_psi_level": plan.psi_level,
+                        "ram_psi_budget_factor": plan.psi_budget_factor,
+                        "ram_snapshot_grezzo": snap.grezzo(),
+                        "p_max_ram": p_max_ram,
+                        "leaf_coeff_dynamic": coeff,
+                        "leaf_coeff_formula": "ram_leaf_cap / usable_budget; ram_leaf_cap = min(leaf_max_tokens profilo, p_max_ram da (budget/(factor*safety)-base-reserve*bpot)/bppt); niente pesi/clamp/minimo 64",
+                        "ram_ratio": ram_ratio,
+                        "cost_model_factor": cost_model.learned_factor,
+                        "cost_model_samples": cost_model.sample_count,
+                        "cost_model_grezzo": cost_model.grezzo()}
         except Exception as e:
             ram_meta = {"ram_error": str(e)}
             ram_leaf_cap = profile["leaf_max_tokens"]
@@ -3303,8 +5443,17 @@ class LlamaCppClient:
                           profile["usable_budget"] - estimate_tokens(system) - estimate_tokens(instruction))
         if leaf_budget <= 0:
             return None
-        # Foglie a output corto: meta' del budget di risposta, mai sotto 64 token.
-        leaf_out = max(64, reserve // 2)
+        if int(profile["leaf_max_chars"]) < 1:
+            log.warning("matrioska non fattibile: leaf_max_chars=%s (leaf_max_tokens=%s, chars_per_token=%s)",
+                        profile["leaf_max_chars"], profile["leaf_max_tokens"], profile["chars_per_token"])
+            return None
+        # Foglie a output corto: meta' del budget di risposta, niente
+        # minimo 64 inventato. reserve < 2: non fattibile dichiarato.
+        leaf_out = reserve // 2
+        if leaf_out < 1:
+            log.warning("matrioska non fattibile: reserve=%s, leaf_out=%s (meta' reale, nessun minimo inventato)",
+                        reserve, leaf_out)
+            return None
         # Checkpoint foglia. La chiave del job NON dipende dalla RAM del momento:
         # il run interrotto salva il proprio leaf_budget e la ripresa riusa quello,
         # cosi' le foglie (e i loro id) restano identiche anche se la RAM cambia.
@@ -3339,8 +5488,8 @@ class LlamaCppClient:
                 log.debug("matrioska checkpoint unavailable (%s)", exc)
                 cp_path, cp_old = None, None
         chunks = split_text(document, max_tokens=leaf_budget, max_chars=profile["leaf_max_chars"],
-                            min_chars=max(1, profile["leaf_max_chars"] // 8),
-                            overlap=max(1, profile["leaf_max_chars"] // 10))
+                            min_chars=max(1, profile["leaf_max_chars"] // FOGLIA_MIN_DIVISORE),
+                            overlap=max(1, profile["leaf_max_chars"] // FOGLIA_OVERLAP_DIVISORE))
         if len(chunks) < 2:
             return None
         covered = set()
@@ -3406,28 +5555,30 @@ class LlamaCppClient:
                 prompt = (instruction + "\n\n[MATRIOSKA LEAF %d/%d | source chars %d-%d]\n" % (i, len(chunks), ch.start, ch.end)
                           + "Use ONLY this part. Extract every relevant fact faithfully, keep dates/names/numbers, "
                           + "mark uncertainty, do not invent. If nothing relevant, say NONE.\n\n" + ch.text)
-                rss0 = _rss_bytes()
-                try:
-                    r = self.chat_full(prompt=prompt, system=system, temperature=temperature,
-                                       max_tokens=leaf_out, thinking=thinking, strip_thinking=strip_thinking,
-                                       extra=extra, timeout=timeout, stream=stream, auto_reduce=False,
-                                       continua=continua, on_partial=None, blocca_altri=blocca_altri,
-                                       timeout_attesa=timeout_attesa, max_total_tokens=max_total_tokens,
-                                       max_turns=max_turns)
-                except ModelError as exc:
-                    _cut_strong(exc, nodes, {"route": "matrioska", "leaves": len(chunks),
-                                           "leaves_done": len(nodes),
-                                           "checkpoint_path": str(cp_path) if cp_path else ""})
-                    raise
+                from .ram_guard import misura_picco_rss
+                with misura_picco_rss() as misura_rss:
+                    try:
+                        r = self.chat_full(prompt=prompt, system=system, temperature=temperature,
+                                           max_tokens=leaf_out, thinking=thinking, strip_thinking=strip_thinking,
+                                           extra=extra, timeout=timeout, stream=stream, auto_reduce=False,
+                                           continua=continua, on_partial=None, blocca_altri=blocca_altri,
+                                           timeout_attesa=timeout_attesa, max_total_tokens=max_total_tokens,
+                                           max_turns=max_turns)
+                    except ModelError as exc:
+                        _cut_strong(exc, nodes, {"route": "matrioska", "leaves": len(chunks),
+                                               "leaves_done": len(nodes),
+                                               "checkpoint_path": str(cp_path) if cp_path else ""})
+                        raise
                 text = "[LEAF %d chars %d-%d]\n%s" % (i, ch.start, ch.end, r.text.strip())
                 if getattr(r, "finish_reason", "") == "length":
                     leaves_trunc += 1
                 nodes.append(text)
                 if part is not None:
-                    rss1 = _rss_bytes()
-                    if cost_model is not None and rss0 is not None and rss1 is not None and rss1 > rss0:
+                    misura = misura_rss.to_dict()
+                    delta_picco = misura["delta_peak_bytes"]
+                    if cost_model is not None and delta_picco is not None and misura["completo"]:
                         try:
-                            cost_model = cost_model.observe(part.prompt_tokens, leaf_out, rss1 - rss0)
+                            cost_model = cost_model.observe(part.prompt_tokens, leaf_out, delta_picco)
                         except Exception:
                             pass
                     completed[part.part_id] = {"result": text, "references": [part.part_id]}
@@ -3472,8 +5623,8 @@ class LlamaCppClient:
                               + "unless identical.\n\n" + joined)
                     if estimate_tokens(system + prompt) > cog:
                         sub = split_text(joined, max_tokens=leaf_budget, max_chars=profile["leaf_max_chars"],
-                                         min_chars=max(1, profile["leaf_max_chars"] // 8),
-                                         overlap=max(1, profile["leaf_max_chars"] // 10))
+                                         min_chars=max(1, profile["leaf_max_chars"] // FOGLIA_MIN_DIVISORE),
+                                         overlap=max(1, profile["leaf_max_chars"] // FOGLIA_OVERLAP_DIVISORE))
                         parts = []
                         for j, ch in enumerate(sub, 1):
                             sp = (instruction + "\n\n[MATRIOSKA PARENT-PART %d/%d]\n" % (j, len(sub))
@@ -3513,6 +5664,11 @@ class LlamaCppClient:
             reply.meta.update({"route": "matrioska", "cognitive_limit": cog, "prompt_tokens": ptoks,
                                "leaves": len(chunks), "levels": level, "coverage": coverage, **ram_meta,
                                "leaf_output_cap": leaf_out, "leaves_truncated": leaves_trunc,
+                               "leaf_split": {"min_divisore": FOGLIA_MIN_DIVISORE,
+                                              "overlap_divisore": FOGLIA_OVERLAP_DIVISORE,
+                                              "min_chars": max(1, profile["leaf_max_chars"] // FOGLIA_MIN_DIVISORE),
+                                              "overlap": max(1, profile["leaf_max_chars"] // FOGLIA_OVERLAP_DIVISORE),
+                                              "sorgente": "politica_dichiarata"},
                                "parents_deterministic": det_parents, "checkpoint_resumed": resumed,
                                "checkpoint_path": str(cp_path) if cp_path else None,
                                "cost_model_factor": getattr(cost_model, "learned_factor", None),
@@ -3524,7 +5680,7 @@ class LlamaCppClient:
         finally:
             self._in_matrioska = False
 
-    def chat_full(self, prompt: str = "", system: str = "", temperature: float = 0.7, *,
+    def chat_full(self, prompt: str = "", system: str = "", temperature: float = TEMPERATURA_CHAT, *,
                   messages: Optional[List[Dict[str, Any]]] = None,
                   tools: Optional[List[Dict[str, Any]]] = None, max_tokens: Optional[int] = None,
                   thinking: Optional[bool] = None, strip_thinking: bool = True, force_action: bool = False,
@@ -3532,13 +5688,23 @@ class LlamaCppClient:
                   auto_reduce: Optional[bool] = None, continua: Optional[bool] = None,
                   on_partial: Optional[Callable[[str], None]] = None, blocca_altri: bool = True,
                   timeout_attesa: Optional[float] = None, tool_choice: Any = None,
-                  max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS, max_turns: int = DEFAULT_MAX_TURNS,
+                  max_total_tokens: Optional[int] = DEFAULT_MAX_TOTAL_TOKENS,
+                  max_turns: Optional[int] = DEFAULT_MAX_TURNS,
                   continuation_context: str = "auto",
-                  action_validator: Optional[Callable[[ChatReply], bool]] = None, act_retries: int = 1,
+                  action_validator: Optional[Callable[[ChatReply], bool]] = None, act_retries: int = ACT_RETRIES_DEFAULT,
                   reduce_question: Optional[str] = None) -> ChatReply:
         """One chat request with budgeting, continuation and action enforcement.
 
+        ``temperature`` default TEMPERATURA_CHAT (0.7) e ``act_retries`` default
+        ACT_RETRIES_DEFAULT (1) sono POLITICA di qualita' dichiarata (punto07p),
+        non una misura del modello.
         ``max_tokens`` caps ONE turn; ``max_total_tokens``/``max_turns`` cap the continuation.
+        I default (32768/8) sono POLITICA dichiarata dell'host (protezione memoria/tempo),
+        non una misura. ``None`` = nessun cap su quel limite, scelta esplicita del chiamante;
+        ogni altro valore deve essere un intero > 0 (ValueError col nome e il valore).
+        Lo stop per cap e' dichiarato in ``reply.meta["continuation_stopped"]``
+        ("max_turns" o "max_total_tokens"); la politica usata e' sempre in
+        ``reply.meta["continuation_policy"]``.
         ``continua``: finish an answer cut by the token limit (default: on for local servers, off for
         OpenAICompatClient). A still-truncated answer is returned with ``reply.meta["truncated"] = True``.
         ``force_action``: the model must act (tool call). Uses tool_choice=required when ``tools``
@@ -3546,6 +5712,10 @@ class LlamaCppClient:
         you define "acted" for your own text protocol. ``on_partial`` receives live text deltas
         (main turn, thinking-off retry and continuations; not the tool-argument retry, the action nudge or the internal reduction calls); the returned ``reply.text`` is authoritative.
         """
+        for _nome, _val in (("max_total_tokens", max_total_tokens), ("max_turns", max_turns)):
+            if _val is not None and (not isinstance(_val, int) or isinstance(_val, bool) or _val <= 0):
+                raise ValueError("%s deve essere None (nessun cap, scelta esplicita) o un intero > 0: %r"
+                                 % (_nome, _val))
         if messages:
             msgs = [dict(m) for m in messages]
         else:
@@ -3572,7 +5742,8 @@ class LlamaCppClient:
         # Spilling can create branches: declare the reader, one dedup by name.
         if getattr(self, "spill", False):
             self._declare_ramo(c)
-        with lavoro_atomico(self.base_url, blocca_altri=blocca_altri, timeout_attesa=timeout_attesa):
+        with lavoro_atomico(self.base_url, blocca_altri=blocca_altri, timeout_attesa=timeout_attesa,
+                            model_id=(self.model or self._model_seen)):
             reply = self._run(c, force_action, action_validator, act_retries, auto_reduce, reduce_question)
         self._spill(reply)
         return reply
@@ -3586,14 +5757,22 @@ class LlamaCppClient:
             info = {"n_ctx": int(self.n_ctx), "detected": True, "source": "user"}
         else:
             # Cloud APIs do not advertise their window. Use what a previous
-            # overflow error taught us, if anything; otherwise assume wide and
-            # say so, instead of pretending the budget guard verified it.
+            # overflow error taught us, if anything; otherwise the window is
+            # UNKNOWN (None, punto07f): no assumed 128000. The call proceeds
+            # and the server's own overflow error teaches the real window.
             with _MODEL_LOCK:
                 hit = _MODEL_CACHE.get(_check_base_url(self.base_url))
             info = (dict(hit[1]) if hit and hit[1].get("detected")
-                    else {"n_ctx": 128000, "detected": False, "source": "assumed"})
+                    else {"n_ctx": None, "detected": False, "source": "unknown"})
         n_ctx = info["n_ctx"]
         meta.update({"n_ctx": n_ctx, "n_ctx_detected": info.get("detected", False)})
+        if n_ctx is None:
+            meta["budget_verificato"] = False
+            meta["budget_verificato_motivo"] = ("n_ctx sconosciuto: nessuna finestra nota, "
+                                                "budget non verificato; la chiamata procede, "
+                                                "e' l'errore del server a insegnare la finestra")
+        else:
+            meta["budget_verificato"] = True
         tools_tokens = estimate_tokens(json.dumps(c.tools, ensure_ascii=False), "json") if c.tools else 0
         msgs = c.msgs
         ptoks = self._prompt_tokens(msgs, tools_tokens)
@@ -3601,7 +5780,10 @@ class LlamaCppClient:
         # Room for the answer the plan will actually ask for. Not fitting at
         # all is tight regardless of the answer size.
         want = int(plan.get("max_out") or c.max_tokens or 0)
-        tight = (not plan["fits"]) or plan["free"] < want
+        if plan["fits"] is None:
+            tight = False   # n_ctx sconosciuto: niente auto_reduce da un budget non verificato
+        else:
+            tight = (not plan["fits"]) or plan["free"] < want
         reduce_on = self.auto_reduce if auto_reduce is None else bool(auto_reduce)
         # Inject leggi_ramo if reduction will collapse history
         if reduce_on and tight:
@@ -3630,24 +5812,28 @@ class LlamaCppClient:
         if cog:
             meta["cognitive_limit"] = cog
             meta["cognitive_limit_raw"] = cog_raw
-            now = plan["usable"] - plan["free"]
+            # usable-free == prompt tokens when verified; with n_ctx unknown
+            # (punto07f) the cognitive window still applies to the real count.
+            now = (plan["usable"] - plan["free"]) if plan["fits"] is not None else self._prompt_tokens(msgs, tools_tokens)
             if now > cog:
                 if reduce_on:
                     msgs = self._reduce_messages(msgs, cog - tools_tokens, reduce_question, meta, tools_schema=c.tools)
                     plan = self._plan(c, n_ctx, self._prompt_tokens(msgs, tools_tokens))
-                    now = plan["usable"] - plan["free"]
+                    now = (plan["usable"] - plan["free"]) if plan["fits"] is not None else self._prompt_tokens(msgs, tools_tokens)
                 if now > cog_raw:
+                    fit_note = ("fits n_ctx=%d but " % n_ctx) if n_ctx is not None else ""
                     raise ModelError(
-                        "the prompt (~%d tokens) fits n_ctx=%d but exceeds the cognitive window "
+                        "the prompt (~%d tokens) %sexceeds the cognitive window "
                         "(%d tokens): the answer would not be reliable. %s" % (
-                            now, n_ctx, cog,
+                            now, fit_note, cog,
                             "Pass auto_reduce=True or split the task." if not reduce_on
                             else "Reduction tried but prompt still too big; split the task."),
                         kind="cognitive_overflow")
-        if not plan["fits"]:
+        if plan["fits"] is False:
             raise ModelError("the prompt (~%d tokens) does not fit n_ctx=%d%s" % (
                 self._prompt_tokens(msgs, tools_tokens), n_ctx, "" if info.get("detected") else
                 " (n_ctx was NOT detected; pass n_ctx=... if the real one is larger)"), kind="context_overflow")
+        # fits None (n_ctx sconosciuto): la chiamata procede, il server e' il giudice.
         acting = force_action and bool(c.tools) and msgs[-1].get("role") != "tool"
         tool_choice = c.tool_choice or ("required" if acting else None)
         reply = self._generate(c, msgs, n_ctx, tools_tokens, tool_choice, meta)
@@ -3667,7 +5853,7 @@ class LlamaCppClient:
                              reply=reply, kind="empty")
         return reply
 
-    def chat(self, prompt: str, system: str = "", temperature: float = 0.7, **options: Any) -> str:
+    def chat(self, prompt: str, system: str = "", temperature: float = TEMPERATURA_CHAT, **options: Any) -> str:
         return self.chat_full(prompt, system, temperature, **options).text
 
     ask = chat
@@ -3714,7 +5900,7 @@ def _load_default_client_config() -> Dict[str, Any]:
 
 
 
-def ask(prompt: str, system: str = "", temperature: float = 0.7, **options: Any) -> str:
+def ask(prompt: str, system: str = "", temperature: float = TEMPERATURA_CHAT, **options: Any) -> str:
     cl = options.pop("client", None)
     if cl is None:
         with _DEFAULT_CLIENT_LOCK:
@@ -3728,21 +5914,39 @@ def ask(prompt: str, system: str = "", temperature: float = 0.7, **options: Any)
 # Adaptive chunking (size comes from the model context)
 # ----------------------------------------------------------------------------
 def _adaptive_params(text: str, prompt_base: str, base_url: str, name: str, kind: Optional[str],
-                     max_chars: int, margine: float, token_counter: Optional[Any],
-                     n_ctx: Optional[int]) -> Tuple[str, Dict[str, Any], int]:
+                     max_chars: Optional[int], margine: float, token_counter: Optional[Any],
+                     n_ctx: Optional[int], riserva_risposta: Optional[int] = None,
+                     overhead_messaggio: Optional[float] = None) -> Tuple[str, Dict[str, Any], int]:
     kind = kind or detect_kind(text, name)
-    info = calcola_spazio_rimasto(prompt_base, base_url, margine, token_counter, kind, n_ctx=n_ctx)
-    eff = max(200, min(max_chars, int(info["spazio_per_pezzo"] * _cpt(kind))))
+    info = calcola_spazio_rimasto(prompt_base, base_url, margine, token_counter, kind, n_ctx=n_ctx,
+                                  riserva_risposta=riserva_risposta, overhead_messaggio=overhead_messaggio)
+    if not info["fattibile"]:
+        # Declared degradation: no silent floor invents chunk space, and iter_chunks
+        # would raise a generic "max_tokens must be >= 1" on spazio <= 0.
+        raise ValueError("chunking non fattibile: %s" % info["motivo"])
+    # Piece space comes from the measured window (spazio_per_pezzo >= 1 when
+    # fattibile), never a hidden 3000. The token->char conversion uses the
+    # declared pessimistic per-kind cpt (punto07b), not a measurement.
+    # Nessun pavimento 200 (rimosso nelle fette precedenti): eff e' lo spazio
+    # reale dalla finestra misurata; sotto 1 il chunking non e' fattibile.
+    derived = int(info["spazio_per_pezzo"] * _cpt(kind))
+    eff = derived if max_chars is None else min(max_chars, derived)
+    if eff < 1:
+        raise ValueError("chunking non fattibile: eff=%d < 1 (spazio_per_pezzo=%s token, cpt=%s, max_chars=%r)"
+                         % (eff, info["spazio_per_pezzo"], _cpt(kind), max_chars))
     return kind, info, eff
 
 
 def iter_chunks_adaptive(text: str, prompt_base: str, base_url: str = DEFAULT_BASE_URL, name: str = "text", *,
-                         kind: Optional[str] = None, max_chars: int = 3000, min_chars: int = 300,
-                         overlap: int = 120, token_counter: Optional[Any] = None,
+                         kind: Optional[str] = None, max_chars: Optional[int] = None, min_chars: int = 1,
+                         overlap: int = 0, token_counter: Optional[Any] = None,
                          temperature_provider: Optional[Callable[[], float]] = None,
-                         margine_sicurezza: float = 0.85, n_ctx: Optional[int] = None) -> Iterator[Chunk]:
+                         margine_sicurezza: float = 0.85, n_ctx: Optional[int] = None,
+                         riserva_risposta: Optional[int] = None,
+                         overhead_messaggio: Optional[float] = None) -> Iterator[Chunk]:
     kind, info, eff = _adaptive_params(text, prompt_base, base_url, name, kind, max_chars,
-                                       margine_sicurezza, token_counter, n_ctx)
+                                       margine_sicurezza, token_counter, n_ctx,
+                                       riserva_risposta, overhead_messaggio)
     yield from iter_chunks(text, name, kind=kind, max_chars=eff, max_tokens=info["spazio_per_pezzo"],
                            min_chars=min_chars, overlap=overlap, token_counter=token_counter,
                            temperature_provider=temperature_provider)
@@ -3755,11 +5959,14 @@ def split_text_adaptive(text: str, prompt_base: str, base_url: str = DEFAULT_BAS
 
 def invia_adattivo(testo_completo: str, prompt_base: str, base_url: str = DEFAULT_BASE_URL, name: str = "text",
                    on_chunk: Optional[Callable[[Chunk, Dict[str, Any], Dict[str, Any]], Any]] = None, *,
-                   kind: Optional[str] = None, max_chars: int = 3000, min_chars: int = 300, overlap: int = 120,
+                   kind: Optional[str] = None, max_chars: Optional[int] = None, min_chars: int = 1, overlap: int = 0,
                    token_counter: Optional[Any] = None,
                    temperature_provider: Optional[Callable[[], float]] = None,
                    margine_sicurezza: float = 0.85, n_ctx: Optional[int] = None,
-                   verifica_esatta: bool = False, verifica_tutti: bool = False
+                   verifica_esatta: bool = False, verifica_tutti: bool = False,
+                   riserva_risposta: Optional[int] = None,
+                   overhead_messaggio: Optional[float] = None,
+                   fattore_sicurezza_rebuild: float = 0.95
                    ) -> Tuple[List[Chunk], Dict[str, Any], List[Any]]:
     """Split to fit the model and call ``on_chunk(chunk, meta, info)`` for each piece.
 
@@ -3767,9 +5974,21 @@ def invia_adattivo(testo_completo: str, prompt_base: str, base_url: str = DEFAUL
     counted exactly (one HTTP call) and every other estimate is scaled by the ratio; if the server
     counts MORE tokens than estimated the text is split again with a smaller limit.
     ``verifica_tutti=True`` also counts every chunk exactly (one HTTP call each).
+    Raises ``ValueError`` with the real numbers when the window cannot host the piece
+    (``info["fattibile"]`` False): no floor invents chunk space.
+    ``fattore_sicurezza_rebuild`` (default 0.95, POLITICA dichiarata contro l'errore
+    di stima, non misura) scala il limite nel rebuild dopo verifica esatta; deve
+    essere in (0,1]. Dichiarato nel meta di ogni chunk insieme a ``rebuild_factor``
+    (rapporto esatto/stimato misurato, None se non verificato).
     """
+    if (not isinstance(fattore_sicurezza_rebuild, (int, float))
+            or isinstance(fattore_sicurezza_rebuild, bool)
+            or not (0 < fattore_sicurezza_rebuild <= 1)):
+        raise ValueError("fattore_sicurezza_rebuild deve essere in (0,1]: %r" % (fattore_sicurezza_rebuild,))
+    fattore_sicurezza_rebuild = float(fattore_sicurezza_rebuild)
     kind, info, eff = _adaptive_params(testo_completo, prompt_base, base_url, name, kind, max_chars,
-                                       margine_sicurezza, token_counter, n_ctx)
+                                       margine_sicurezza, token_counter, n_ctx,
+                                       riserva_risposta, overhead_messaggio)
     limit = info["spazio_per_pezzo"]
 
     def build(max_tokens: int) -> List[Chunk]:
@@ -3789,13 +6008,17 @@ def invia_adattivo(testo_completo: str, prompt_base: str, base_url: str = DEFAUL
     chunks = build(limit)
     can_verify = bool(verifica_esatta or verifica_tutti) and hasattr(token_counter, "count_exact")
     factor, first_exact = 1.0, None
+    rebuild_factor: Optional[float] = None   # rapporto esatto/stimato: None se non verificato
     if can_verify and chunks:
         first_exact = exact_count(chunks[0].text)
         first_est = estimate_tokens(chunks[0].text, chunks[0].kind)
         if first_exact is not None and first_est > 0:
             factor = first_exact / first_est
+            rebuild_factor = factor
             if factor > 1.0:
-                chunks = build(max(20, int(limit / factor * 0.95)))
+                # Correction stays within the honest budget: no floor (was max(20,...))
+                # may invent space above ``limit`` on a small window; >=1 keeps iter_chunks valid.
+                chunks = build(max(1, min(limit, int(limit / factor * fattore_sicurezza_rebuild))))
                 first_exact = exact_count(chunks[0].text) if chunks else None
     results: List[Any] = []
     for i, ch in enumerate(chunks):
@@ -3818,7 +6041,9 @@ def invia_adattivo(testo_completo: str, prompt_base: str, base_url: str = DEFAUL
         meta = {"chunk_index": i, "total_chunks": len(chunks), "is_part_of": "%d/%d" % (i + 1, len(chunks)),
                 "tokens": tokens, "tokens_estimated": estimated, "tokens_exact": exact,
                 "exact_checked": exact is not None, "n_ctx": info["n_ctx"], "limite": limit,
-                "prompt_base_tokens": info["prompt_base_tokens"], "over_limit": over}
+                "prompt_base_tokens": info["prompt_base_tokens"], "over_limit": over,
+                "rebuild_factor": rebuild_factor,
+                "fattore_sicurezza_rebuild": fattore_sicurezza_rebuild}
         if on_chunk:
             results.append(on_chunk(ch, meta, info))
     return chunks, info, results
@@ -3888,11 +6113,12 @@ def _rami_final(client, c, msgs, n_ctx, meta, why, pages, prose=""):
                  "Answer now from what you have, without tools. If it is not enough, "
                  "say what is missing.]" % (why, pages)})
     c2 = replace(c, tools=None, tool_choice=None)
-    ref = int(meta.get("cognitive_limit") or 0) or int(n_ctx * CTX_MARGIN)
+    ref = int(meta.get("cognitive_limit") or 0) or (finestra_utilizzabile(n_ctx, frazione_politica=getattr(client, "ctx_margin", CTX_MARGIN))["usable"] or 0)
     avail = ref - client._prompt_tokens(msgs, 0)
     if avail < 1:
-        raise ModelError("no room for the final answer after %d pages (%s)" % (pages, why),
-                         kind="context_overflow")
+        raise ModelError("no room for the final answer after %d pages (%s)%s" % (
+            pages, why, "" if ref else "; n_ctx sconosciuto e nessuna finestra cognitiva"),
+            kind="context_overflow")
     c2 = replace(c2, max_tokens=min(int(c.max_tokens or avail), avail))
     return client._generate(c2, msgs, n_ctx, 0, None, meta)
 
@@ -3941,12 +6167,12 @@ def _rami_giro(client, c, msgs, reply, n_ctx, tools_tokens, meta):
         if getattr(client, "_store", None) is None:
             ensure_store(client)      # a branch was asked: the store must exist
         ptoks = client._prompt_tokens(msgs, tools_tokens)
-        ref = int(meta.get("cognitive_limit") or 0) or int(n_ctx * CTX_MARGIN)
+        ref = int(meta.get("cognitive_limit") or 0) or (finestra_utilizzabile(n_ctx, frazione_politica=getattr(client, "ctx_margin", CTX_MARGIN))["usable"] or 0)
         room = ref - ptoks - int(c.max_tokens or 0)
         if room < 1:
             meta["rami_stopped"] = "budget"
             return _rami_final(client, c, msgs, n_ctx, meta, "budget", delivered, rest)
-        cap = max(1, int(room * min(client._hw().get("cpt") or _cpt("json"), _cpt("json"))))
+        cap = max(1, int(room * (client._hw().get("cpt") or _cpt("json"))))
         # Normalize ids ONCE so assistant tool_calls and tool replies match
         calls = [dict(call, id=call.get("id") or ("call_%d" % i)) for i, call in enumerate(calls)]
         # Declare EVERY call the model made: a declared id without a tool

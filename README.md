@@ -122,6 +122,28 @@ no error is raised, and the answers quietly get wrong. Calibration is
 never started implicitly, because it costs minutes: you run it once, on
 purpose, and then bocconcini adapts itself to your configuration.
 
+## Adaptive: a small phone and a big server behave differently
+
+Yes — that is the point, and since 5.0.5 it is enforced, not just intended.
+Hardware limits (piece size, leaf size, output budget, number of windows,
+RAM budget, whether reduction goes through the model or stays local) are
+**derived from measurements of your configuration** — the calibrated
+cognitive window, measured chars-per-token, measured speed (tokens/second
+and prefill), real free RAM and, when present, the cgroup quota actually
+granted to the process. The same document therefore produces small bites
+and local reduction on a phone, and much larger bites and model reduction
+on a fast server with a big window. No number measured on the reference
+phone is imposed on your machine, and no universal ceiling tuned on one
+device caps another.
+
+What remains fixed is only what is not hardware: safety and quality policy
+(retry/convergence limits, output-size protection caps, declared
+coefficients of the Matrioska profile until `calibra_navigazione` measures
+the real curve). Those are named, declared in result metadata with their
+provenance, and configurable — never disguised as measurements. When a
+needed measurement is missing, bocconcini says so (declared infeasible or
+declared fallback) instead of inventing a budget.
+
 ## Talking to a model — one way in, one way out
 
 bocconcini has **one entry point** and **one exit point**. Learn these two
@@ -214,8 +236,11 @@ navigation is exploratory: its last live measure on large documents was
 ## The other pieces, briefly
 
 - **Chunking that respects structure** — `split_text` / `iter_chunks`
-  split text, Python and JSON without ever cutting inside a string or an
-  escape sequence. Chunks carry their exact position in the source.
+  split text, Python and JSON without ever cutting inside a string, a
+  docstring or a parenthesised expression. A single indivisible Python
+  unit larger than the limit stays whole — a slightly bigger chunk,
+  declared `oversize` in metadata, never corrupted code. Chunks carry
+  their exact position in the source.
 - **Calibration profile** — only a passed probe is stored, with no
   expiry: it is a property of your model and configuration, not of the
   moment. Budgets are derived from those measurements, with no fixed
@@ -238,7 +263,10 @@ from.
 
 Default base URL: `http://127.0.0.1:8082` (KoboldCpp / llama.cpp).
 Override with the `BOCCONCINI_BASE_URL` environment variable. Ollama and
-OpenAI-compatible servers go through `OpenAICompatClient`.
+OpenAI-compatible servers go through `OpenAICompatClient`. An API key is
+never sent over plain HTTP to a non-loopback address (a private LAN IP is
+not a safe channel): use HTTPS, or explicitly opt in with
+`allow_insecure_http_api_key=True` if you really mean it.
 
 **Verification status, honestly:** verified live only with KoboldCpp on a
 Samsung S20 Ultra with smol-tools-4b. llama.cpp native, Ollama and cloud
@@ -252,6 +280,11 @@ python tests/test_bocconcini.py      # 31/31
 python tests/test_regressioni.py     # 12/12
 python tests/test_sintesi_ab.py      # 25/25
 python tests/benchmark_tank.py --no-model   # scan only, milliseconds
+python tests/test_finestre_naturali.py      # 6/7: known lexical-mismatch
+                                            # failure ("versione della
+                                            # libreria" does not surface the
+                                            # __version__ line in the huge
+                                            # client.py) — declared, not hidden
 ```
 
 ## License and name
@@ -269,6 +302,45 @@ Italian edition: [README.it.md](README.it.md).
 ## Contributors
 
 - **r4mp** — tester report on very different hardware (124 GB host, Qwen 35B via llama.cpp, verified cognitive window of at least 45,104 tokens), found two bogus cached calibration windows caused by transport errors and a silent fit-guard skip, and contributed the fix with fake-server tests (PR #3).
+
+## What changed in 5.0.5
+
+An audit pass on the honesty guarantees, fixed one point at a time on the
+reference phone, each with a targeted test before/after and the same live
+4-needle empirical test (3/3 present needles found, the absent one
+correctly missing, before and after every point):
+
+- **Fixed ceilings removed from hardware decisions.** Output caps of 128
+  and 400 tokens, a 12-piece reduction limit, fixed docs/view budgets
+  (2000/4000/1200) and a window size computed with an implicit
+  chars-per-token are gone: those values now derive from the calibrated
+  window, measured chars-per-token, measured speed and real RAM. On the
+  reference phone the ask-windows output budget went 128 → 824 tokens; on
+  a large-window server the same code allows 30,000. Remaining fixed
+  numbers are declared safety/quality policy, named and configurable.
+- **Python splitter** never cuts inside a string, docstring or
+  parentheses; an indivisible unit stays whole and is declared oversize.
+- **RAM guard** reads cgroup v2/v1 limits (`memory.max`/`memory.current`)
+  when present and budgets against the quota actually granted, not just
+  global free RAM; on Android, where the per-app limit is not readable,
+  that is declared instead of invented. The learned leaf cost now records
+  the real RSS peak during the work, not the final delta.
+- **Validation**: a defective token counter (negative, NaN, zero on
+  non-empty text) and impossible RAM-model values (NaN/inf/negative,
+  `True` as a measurement) are refused loudly instead of silently
+  becoming zero or exploding later.
+- **Grounding** accepts a correct value the model wrapped in Markdown
+  (`**CHARLIE-3333**`) while still rejecting decoys and absent values.
+- **API key over HTTP**: refused for non-loopback addresses unless you
+  explicitly opt in (see Servers above).
+- Module and package version aligned at 5.0.5.
+
+Honest limits, unchanged: verified live only with KoboldCpp on the
+reference phone; `naviga()` remains exploratory (last live measure 1/6 on
+large documents — use `ask_stepwise`); Matrioska profile coefficients are
+declared policy until `calibra_navigazione` measures the curve on your
+configuration; without calibration some paths now declare themselves
+infeasible instead of guessing a budget.
 
 ## What changed in 5.0.4
 

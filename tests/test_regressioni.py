@@ -76,7 +76,15 @@ with tempfile.TemporaryDirectory() as td:
 class R:
     def __init__(self, text="", calls=None):
         self.text, self.tool_calls = text, calls or []
-class Finto:
+
+class ProfiloFinto:
+    """Profilo dichiarato del fake: 5.0.5 non inventa budget senza misura."""
+    def _info(self): return {"n_ctx": 4096}
+    def _hw(self): return {"msg_overhead": 8.0, "cpt": 3.2}
+    def _cog_stored(self): return 2048
+    def working_budget(self, reserve=0): return 2048 - reserve
+
+class Finto(ProfiloFinto):
     def __init__(self):
         self.n = 0
     def chat_full(self, **kw):

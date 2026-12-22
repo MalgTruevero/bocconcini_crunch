@@ -3,13 +3,25 @@
 Funzionalita principali:
 - Lettura di /proc/meminfo (memoria disponibile e swap), /proc/self/status (VmRSS)
   e, se presente e leggibile, PSI memoria (/proc/pressure/memory).
+- Lettura della RAM concessa via cgroup v2 (memory.max/memory.current) o v1
+  (memory.limit_in_bytes/memory.usage_in_bytes): il budget usa
+  min(mem_available, quota_residua se nota). Quota non leggibile = fallback
+  /proc/meminfo dichiarato; su Android il limite di processo non leggibile
+  non viene inventato.
 - Lock multi-processo atomico ("una REM sola") basato su flock POSIX (senza unlink
   del file di lock al rilascio, con rilascio automatico del kernel su crash).
 - Stima prudenziale del picco di memoria di una foglia da token prompt/output e
   coefficiente appreso aggiornabile tramite osservazioni reali.
 - Decisione adattiva tra esecuzione intera ("intera"), divisione in 2 tempi
   ("2_tempi") o in piu pezzi ("piu_pezzi") combinando RAM e PSI, senza mai
-  rifiutare ne troncare l'input.
+  troncare l'input. Budget <= 0 o overhead che non entra: piano NON
+  FATTIBILE dichiarato (fattibile=False), salvo degrado scelto
+  esplicitamente dal chiamante (consenti_degrado=True).
+- Prior vs misura separati: i default di LeafCostModel e PlannerConfig sono
+  PRIOR/POLITICA dichiarati (sorgente nel piano), mai presentati come misura;
+  i campioni osservati sono conservati grezzi, senza clamp che nasconda
+  picchi reali (un valore fuori dalle soglie di sospetto e' dichiarato
+  sospetto, non tagliato).
 - Salvataggio atomico del checkpoint dopo ogni pezzo completato.
 - Ripresa idempotente dopo interruzione senza duplicare l'esecuzione dei pezzi.
 - Unione deterministica e priva di duplicati dei riferimenti prodotti dai pezzi.
@@ -18,7 +30,7 @@ Funzionalita principali:
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 import errno
@@ -33,6 +45,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 import time
 from typing import Any, TypeVar
 
@@ -42,7 +55,30 @@ SCHEMA_VERSION = 1
 DEFAULT_MEMINFO_PATH = "/proc/meminfo"
 DEFAULT_STATUS_PATH = "/proc/self/status"
 DEFAULT_PSI_MEMORY_PATH = "/proc/pressure/memory"
+# --- Politica dichiarata (punto 07y): valori storici invariati, non misure ---
+
+# 8.6 Split testo: finestra di ricerca del confine naturale attorno al taglio
+# ideale = max(1, min(SPLIT_CONFINE_MAX_CHARS, lunghezza_parte // SPLIT_CONFINE_DIVISORE)).
+# 64 caratteri e divisore 4 sono politica locale dichiarata; il minimo 1 e'
+# strutturale (mai finestra nulla). Evidenza: attributo ultimo_split_confine.
+SPLIT_CONFINE_MAX_CHARS = 64
+SPLIT_CONFINE_DIVISORE = 4
+
+# 8.7 Lock REM: politica host dichiarata, non misura.
+# Poll 0.05 s = passo di attesa tra i tentativi (valore storico invariato).
 DEFAULT_LOCK_POLL_INTERVAL_SECONDS = 0.05
+# Timeout default 0.0: nel codice storico 0 = NESSUNA attesa (fail-fast,
+# LockAlreadyHeldError immediato al primo conflitto), NON attesa infinita.
+# Comportamento invariato (punto 07y: nessun cambio a default); la scheda
+# descriveva 0 come attesa infinita: discrepanza dichiarata per Lumo.
+# Un timeout > 0 esplicito del chiamante abilita l'attesa fino a scadenza (stop).
+LOCK_TIMEOUT_DEFAULT_SECONDS = 0.0
+
+# 8.8 Formato id congelato (idempotenza): troncamenti hex di SHA-256, non tetti
+# risorsa. 12 hex = 48 bit (part_id), 24 hex = 96 bit (job_id): collisioni
+# possibili ma dichiarate; id/checkpoint esistenti restano validi.
+HASH_PAYLOAD_ID_HEX = 12
+HASH_JOB_ID_HEX = 24
 
 _UNIT_MULTIPLIERS: dict[str, int] = {
     "": 1,
@@ -62,6 +98,21 @@ _PSI_LINE_RE = re.compile(
     r"^(some|full)\s+avg10=([0-9]+(?:\.[0-9]+)?)\s+avg60=([0-9]+(?:\.[0-9]+)?)"
     r"\s+avg300=([0-9]+(?:\.[0-9]+)?)\s+total=([0-9]+)\s*$"
 )
+
+
+# BUG5: validazione tipo/finitezza/intervallo alla costruzione, errori col nome campo.
+def _require_int(name: str, value: Any, minimo: int = 0) -> None:
+    if type(value) is not int:  # bool escluso: type(True) is bool
+        raise TypeError(f"{name} deve essere un int")
+    if value < minimo:
+        raise ValueError(f"{name} deve essere >= {minimo}")
+
+
+def _require_number(name: str, value: Any) -> None:
+    if type(value) not in (int, float):  # bool escluso
+        raise TypeError(f"{name} deve essere un numero (int o float)")
+    if type(value) is float and not math.isfinite(value):
+        raise ValueError(f"{name} deve essere finito")
 
 
 class RamGuardError(RuntimeError):
@@ -117,10 +168,10 @@ class PsiEntry:
             ("avg60", self.avg60),
             ("avg300", self.avg300),
         ):
-            if not math.isfinite(value) or value < 0.0 or value > 100.0:
-                raise ValueError(f"{name} deve essere un numero finito in [0, 100]")
-        if self.total_us < 0:
-            raise ValueError("total_us deve essere >= 0")
+            _require_number(name, value)
+            if not 0.0 <= value <= 100.0:
+                raise ValueError(f"{name} deve essere in [0, 100]")
+        _require_int("total_us", self.total_us)
 
 
 @dataclass(frozen=True)
@@ -130,6 +181,17 @@ class MemoryPsi:
     some: PsiEntry | None = None
     full: PsiEntry | None = None
     source: str = DEFAULT_PSI_MEMORY_PATH
+    timestamp: str | None = None
+
+    def grezzo(self) -> dict[str, Any]:
+        def _e(e: PsiEntry | None) -> dict[str, Any] | None:
+            if e is None:
+                return None
+            return {"avg10": e.avg10, "avg60": e.avg60,
+                    "avg300": e.avg300, "total_us": e.total_us}
+        return {"presente": self.some is not None or self.full is not None,
+                "some": _e(self.some), "full": _e(self.full),
+                "sorgente": self.source, "timestamp": self.timestamp}
 
     @property
     def some_peak_pct(self) -> float:
@@ -154,6 +216,10 @@ class PsiAssessment:
     some_pct: float
     full_pct: float
     reason: str
+    presente: bool = True
+    formula: str = ""
+    ingressi: dict[str, Any] = field(default_factory=dict)
+    politica: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -167,6 +233,45 @@ class MemorySnapshot:
     rss_bytes: int
     hwm_bytes: int | None = None
     psi: MemoryPsi | None = None
+    timestamp: str | None = None
+    sorgenti: dict[str, Any] | None = None
+    quota_concessa: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("mem_total_bytes", "mem_available_bytes",
+                     "swap_total_bytes", "swap_free_bytes", "rss_bytes"):
+            _require_int(name, getattr(self, name))
+        if self.hwm_bytes is not None:
+            _require_int("hwm_bytes", self.hwm_bytes)
+        if self.mem_available_bytes > self.mem_total_bytes:
+            raise ValueError("mem_available_bytes deve essere <= mem_total_bytes")
+        if self.swap_free_bytes > self.swap_total_bytes:
+            raise ValueError("swap_free_bytes deve essere <= swap_total_bytes")
+
+    def grezzo(self) -> dict[str, Any]:
+        """Snapshot grezzo con provenienza; PSI/quota assenti dichiarati, non zero finto."""
+        return {
+            "mem_total_bytes": self.mem_total_bytes,
+            "mem_available_bytes": self.mem_available_bytes,
+            "swap_total_bytes": self.swap_total_bytes,
+            "swap_free_bytes": self.swap_free_bytes,
+            "swap_used_bytes": self.swap_used_bytes,
+            "rss_bytes": self.rss_bytes,
+            "hwm_bytes": self.hwm_bytes,
+            "psi": (self.psi.grezzo() if self.psi is not None else
+                    {"presente": False, "some": None, "full": None,
+                     "sorgente": "assente (non leggibile o non presente)",
+                     "timestamp": None}),
+            "quota_concessa": (self.quota_concessa if self.quota_concessa is not None else
+                               {"presente": False, "limite_bytes": None, "uso_bytes": None,
+                                "residua_bytes": None, "sorgente": "non letta",
+                                "versione": None, "percorso": None, "android": None,
+                                "fallback": "/proc/meminfo (fallback dichiarato)",
+                                "timestamp": None,
+                                "errore": "quota non letta (dichiarato, non inventata)"}),
+            "timestamp": self.timestamp,
+            "sorgenti": self.sorgenti,
+        }
 
     @property
     def swap_used_bytes(self) -> int:
@@ -198,11 +303,20 @@ class PeakEstimate:
     learned_factor: float
     safety_factor: float
     estimated_peak_bytes: int
+    sorgente_costo: str = "prior"
+    formula: str = "(base_overhead + prompt*bppt + output*bpot) * learned_factor * safety_factor"
 
 
 @dataclass(frozen=True)
 class LeafCostModel:
-    """Modello lineare con fattore moltiplicativo appreso per il picco di una foglia."""
+    """Costo foglia: PRIOR dichiarato finche' sample_count == 0, poi misura.
+
+    I default (base 8MiB, 4096/8192 B/token, safety 1.25, EWMA) sono un
+    prior, mai una misura: sorgente lo dichiara. observe() conserva i
+    campioni grezzi e il picco osservato; nessun clamp 0.5..16 taglia il
+    fattore appreso: min/max_learned_factor restano solo come soglie di
+    SOSPETTO dichiarate (fuori soglia = sospetto dichiarato, valore tenuto).
+    """
 
     base_overhead_bytes: int = 8 * 1024 * 1024
     bytes_per_prompt_token: float = 4096.0
@@ -214,28 +328,74 @@ class LeafCostModel:
     ewma_alpha_down: float = 0.15
     min_learned_factor: float = 0.5
     max_learned_factor: float = 16.0
+    campioni_grezzi: tuple = ()
+    picco_osservato_bytes: int | None = None
+    ultimo_ratio_grezzo: float | None = None
+    sospetto: str | None = None
+    contesto: str | None = None
+
+    @property
+    def sorgente(self) -> str:
+        if self.sample_count == 0:
+            return "prior (default dichiarato, nessuna misura)"
+        return "misura (EWMA su campioni grezzi conservati)"
+
+    def grezzo(self) -> dict[str, Any]:
+        return {
+            "sorgente": self.sorgente,
+            "base_overhead_bytes": {"valore": self.base_overhead_bytes, "sorgente": "prior dichiarato"},
+            "bytes_per_prompt_token": {"valore": self.bytes_per_prompt_token, "sorgente": "prior dichiarato"},
+            "bytes_per_output_token": {"valore": self.bytes_per_output_token, "sorgente": "prior dichiarato"},
+            "learned_factor": {"valore": self.learned_factor, "sorgente": self.sorgente},
+            "safety_factor": {"valore": self.safety_factor, "sorgente": "politica dichiarata"},
+            "sample_count": self.sample_count,
+            "campioni_grezzi": list(self.campioni_grezzi),
+            "picco_osservato_bytes": self.picco_osservato_bytes,
+            "ultimo_ratio_grezzo": self.ultimo_ratio_grezzo,
+            "sospetto": self.sospetto,
+            "contesto": self.contesto,
+            "soglie_sospetto": {"min": self.min_learned_factor, "max": self.max_learned_factor,
+                                "criterio": "ratio grezzo fuori [min, max] = sospetto dichiarato, valore NON tagliato"},
+            "incertezza": ("nessuna misura: prior" if self.sample_count == 0 else
+                           "EWMA alpha_up=%s alpha_down=%s su %d campioni" % (
+                               self.ewma_alpha_up, self.ewma_alpha_down, self.sample_count)),
+        }
 
     def __post_init__(self) -> None:
-        if self.base_overhead_bytes < 0:
-            raise ValueError("base_overhead_bytes deve essere >= 0")
-        if self.bytes_per_prompt_token < 0 or self.bytes_per_output_token < 0:
-            raise ValueError("I coefficienti per token devono essere >= 0")
+        _require_int("base_overhead_bytes", self.base_overhead_bytes)
+        for name in ("bytes_per_prompt_token", "bytes_per_output_token"):
+            value = getattr(self, name)
+            _require_number(name, value)
+            if value < 0:
+                raise ValueError(f"{name} deve essere >= 0")
+        _require_number("learned_factor", self.learned_factor)
         if self.learned_factor <= 0:
             raise ValueError("learned_factor deve essere > 0")
+        _require_number("safety_factor", self.safety_factor)
         if self.safety_factor < 1.0:
             raise ValueError("safety_factor deve essere >= 1.0")
-        if self.sample_count < 0:
-            raise ValueError("sample_count deve essere >= 0")
-        if not (0.0 < self.ewma_alpha_up <= 1.0):
-            raise ValueError("ewma_alpha_up deve essere in (0, 1]")
-        if not (0.0 < self.ewma_alpha_down <= 1.0):
-            raise ValueError("ewma_alpha_down deve essere in (0, 1]")
-        if self.min_learned_factor <= 0 or self.max_learned_factor < self.min_learned_factor:
-            raise ValueError("Limiti learned_factor non validi")
+        _require_int("sample_count", self.sample_count)
+        for name in ("ewma_alpha_up", "ewma_alpha_down"):
+            value = getattr(self, name)
+            _require_number(name, value)
+            if not 0.0 < value <= 1.0:
+                raise ValueError(f"{name} deve essere in (0, 1]")
+        _require_number("min_learned_factor", self.min_learned_factor)
+        if self.min_learned_factor <= 0:
+            raise ValueError("min_learned_factor deve essere > 0")
+        _require_number("max_learned_factor", self.max_learned_factor)
+        if self.max_learned_factor < self.min_learned_factor:
+            raise ValueError("max_learned_factor deve essere >= min_learned_factor")
+        if self.picco_osservato_bytes is not None:
+            _require_int("picco_osservato_bytes", self.picco_osservato_bytes)
+        if self.ultimo_ratio_grezzo is not None:
+            _require_number("ultimo_ratio_grezzo", self.ultimo_ratio_grezzo)
+            if self.ultimo_ratio_grezzo < 0:
+                raise ValueError("ultimo_ratio_grezzo deve essere >= 0")
 
     def raw_estimate_bytes(self, prompt_tokens: int, output_tokens: int) -> tuple[float, float, float]:
-        if prompt_tokens < 0 or output_tokens < 0:
-            raise ValueError("prompt_tokens e output_tokens devono essere >= 0")
+        _require_int("prompt_tokens", prompt_tokens)
+        _require_int("output_tokens", output_tokens)
         prompt_bytes = prompt_tokens * self.bytes_per_prompt_token
         output_bytes = output_tokens * self.bytes_per_output_token
         raw = self.base_overhead_bytes + prompt_bytes + output_bytes
@@ -255,6 +415,7 @@ class LeafCostModel:
             learned_factor=self.learned_factor,
             safety_factor=self.safety_factor,
             estimated_peak_bytes=peak,
+            sorgente_costo=self.sorgente,
         )
 
     def observe(
@@ -262,11 +423,20 @@ class LeafCostModel:
         prompt_tokens: int,
         output_tokens: int,
         observed_peak_bytes: int,
+        contesto: str | None = None,
     ) -> LeafCostModel:
-        """Restituisce un nuovo modello con learned_factor aggiornato in modo asimmetrico."""
-        if observed_peak_bytes < 0:
-            raise ValueError("observed_peak_bytes deve essere >= 0")
+        """Nuovo modello da un campione vero: grezzo conservato, niente clamp.
+
+        Il ratio osservato entra intero nell'EWMA; se cade fuori dalle
+        soglie di sospetto dichiarate, sospetto lo dice e il valore resta.
+        """
+        _require_int("observed_peak_bytes", observed_peak_bytes)
         _, _, raw = self.raw_estimate_bytes(prompt_tokens, output_tokens)
+        campione = {"prompt_tokens": prompt_tokens, "output_tokens": output_tokens,
+                    "observed_peak_bytes": observed_peak_bytes,
+                    "raw_prior_bytes": raw, "timestamp": _utc_now_iso(),
+                    "contesto": contesto or self.contesto}
+        picco = max(self.picco_osservato_bytes or 0, observed_peak_bytes)
         if raw <= 0:
             return LeafCostModel(
                 base_overhead_bytes=self.base_overhead_bytes,
@@ -279,27 +449,40 @@ class LeafCostModel:
                 ewma_alpha_down=self.ewma_alpha_down,
                 min_learned_factor=self.min_learned_factor,
                 max_learned_factor=self.max_learned_factor,
+                campioni_grezzi=self.campioni_grezzi + (campione,),
+                picco_osservato_bytes=picco,
+                ultimo_ratio_grezzo=self.ultimo_ratio_grezzo,
+                sospetto="raw prior <= 0: ratio non calcolabile, campione conservato senza aggiornare il fattore",
+                contesto=contesto or self.contesto,
             )
-
         observed_ratio = observed_peak_bytes / raw
+        campione["ratio_grezzo"] = observed_ratio
         if self.sample_count == 0:
             updated_factor = observed_ratio
         else:
             alpha = self.ewma_alpha_up if observed_ratio > self.learned_factor else self.ewma_alpha_down
             updated_factor = (1.0 - alpha) * self.learned_factor + alpha * observed_ratio
-
-        clamped = min(self.max_learned_factor, max(self.min_learned_factor, updated_factor))
+        sospetto = None
+        if not (self.min_learned_factor <= observed_ratio <= self.max_learned_factor):
+            sospetto = ("ratio grezzo %.6g fuori soglie sospetto dichiarate [%s, %s]: "
+                        "valore conservato intero, non tagliato" % (
+                            observed_ratio, self.min_learned_factor, self.max_learned_factor))
         return LeafCostModel(
             base_overhead_bytes=self.base_overhead_bytes,
             bytes_per_prompt_token=self.bytes_per_prompt_token,
             bytes_per_output_token=self.bytes_per_output_token,
-            learned_factor=round(clamped, 6),
+            learned_factor=round(updated_factor, 6),
             safety_factor=self.safety_factor,
             sample_count=self.sample_count + 1,
             ewma_alpha_up=self.ewma_alpha_up,
             ewma_alpha_down=self.ewma_alpha_down,
             min_learned_factor=self.min_learned_factor,
             max_learned_factor=self.max_learned_factor,
+            campioni_grezzi=self.campioni_grezzi + (campione,),
+            picco_osservato_bytes=picco,
+            ultimo_ratio_grezzo=observed_ratio,
+            sospetto=sospetto,
+            contesto=contesto or self.contesto,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -314,27 +497,48 @@ class LeafCostModel:
             "ewma_alpha_down": self.ewma_alpha_down,
             "min_learned_factor": self.min_learned_factor,
             "max_learned_factor": self.max_learned_factor,
+            "campioni_grezzi": list(self.campioni_grezzi),
+            "picco_osservato_bytes": self.picco_osservato_bytes,
+            "ultimo_ratio_grezzo": self.ultimo_ratio_grezzo,
+            "sospetto": self.sospetto,
+            "contesto": self.contesto,
+            "sorgente": self.sorgente,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> LeafCostModel:
+        # Tollera i dict vecchi (pre-punto06): campi nuovi assenti = prior.
         return cls(
-            base_overhead_bytes=int(data["base_overhead_bytes"]),
-            bytes_per_prompt_token=float(data["bytes_per_prompt_token"]),
-            bytes_per_output_token=float(data["bytes_per_output_token"]),
-            learned_factor=float(data["learned_factor"]),
-            safety_factor=float(data["safety_factor"]),
+            base_overhead_bytes=int(data.get("base_overhead_bytes", 8 * 1024 * 1024)),
+            bytes_per_prompt_token=float(data.get("bytes_per_prompt_token", 4096.0)),
+            bytes_per_output_token=float(data.get("bytes_per_output_token", 8192.0)),
+            learned_factor=float(data.get("learned_factor", 1.0)),
+            safety_factor=float(data.get("safety_factor", 1.25)),
             sample_count=int(data.get("sample_count", 0)),
             ewma_alpha_up=float(data.get("ewma_alpha_up", 0.40)),
             ewma_alpha_down=float(data.get("ewma_alpha_down", 0.15)),
             min_learned_factor=float(data.get("min_learned_factor", 0.5)),
             max_learned_factor=float(data.get("max_learned_factor", 16.0)),
+            campioni_grezzi=tuple(data.get("campioni_grezzi") or ()),
+            picco_osservato_bytes=data.get("picco_osservato_bytes"),
+            ultimo_ratio_grezzo=data.get("ultimo_ratio_grezzo"),
+            sospetto=data.get("sospetto"),
+            contesto=data.get("contesto"),
         )
 
 
 @dataclass(frozen=True)
 class PlannerConfig:
-    """Configurazione del budget RAM+PSI per il pianificatore adattivo."""
+    """Politica host RAM+PSI: frazione/riserva/soglie sono POLITICA, non misura.
+
+    Il piano restituito dichiara sempre la politica usata e la sua sorgente
+    (default dichiarato o chiamante). consenti_degrado=False (default):
+    budget <= 0 o picco che non entra = piano non fattibile dichiarato;
+    True = il chiamante sceglie esplicitamente il degrado.
+    psi_force_*: opt-in esplicito; di default PSI e' un segnale che riduce
+    il budget, il numero di pezzi nasce da picco stimato / budget vero,
+    non da un numero universale (2/3).
+    """
 
     max_ram_fraction: float = 0.65
     swap_weight: float = 0.0
@@ -350,30 +554,62 @@ class PlannerConfig:
     psi_full_high_pct: float = 15.0
     psi_high_budget_factor: float = 0.35
     psi_min_budget_factor: float = 0.15
-    psi_force_split_on_high: bool = True
-    psi_force_multi_part_on_critical: bool = True
+    psi_force_split_on_high: bool = False
+    psi_force_multi_part_on_critical: bool = False
+    consenti_degrado: bool = False
+
+    def politica_dichiarata(self, sorgente: str = "default dichiarato") -> dict[str, Any]:
+        return {
+            "sorgente": sorgente,
+            "natura": "politica host, non misura",
+            "max_ram_fraction": self.max_ram_fraction,
+            "swap_weight": self.swap_weight,
+            "reserve_bytes": self.reserve_bytes,
+            "rss_limit_bytes": self.rss_limit_bytes,
+            "output_scales_with_parts": self.output_scales_with_parts,
+            "per_part_output_overhead_tokens": self.per_part_output_overhead_tokens,
+            "min_chunk_tokens": self.min_chunk_tokens,
+            "max_parts": self.max_parts,
+            "psi_some_elevated_pct": self.psi_some_elevated_pct,
+            "psi_some_high_pct": self.psi_some_high_pct,
+            "psi_full_elevated_pct": self.psi_full_elevated_pct,
+            "psi_full_high_pct": self.psi_full_high_pct,
+            "psi_high_budget_factor": self.psi_high_budget_factor,
+            "psi_min_budget_factor": self.psi_min_budget_factor,
+            "psi_force_split_on_high": self.psi_force_split_on_high,
+            "psi_force_multi_part_on_critical": self.psi_force_multi_part_on_critical,
+            "consenti_degrado": self.consenti_degrado,
+        }
 
     def __post_init__(self) -> None:
-        if not (0.0 < self.max_ram_fraction <= 1.0):
+        _require_number("max_ram_fraction", self.max_ram_fraction)
+        if not 0.0 < self.max_ram_fraction <= 1.0:
             raise ValueError("max_ram_fraction deve essere in (0, 1]")
-        if not (0.0 <= self.swap_weight <= 1.0):
+        _require_number("swap_weight", self.swap_weight)
+        if not 0.0 <= self.swap_weight <= 1.0:
             raise ValueError("swap_weight deve essere in [0, 1]")
-        if self.reserve_bytes < 0:
-            raise ValueError("reserve_bytes deve essere >= 0")
-        if self.rss_limit_bytes is not None and self.rss_limit_bytes <= 0:
-            raise ValueError("rss_limit_bytes deve essere > 0 o None")
-        if self.per_part_output_overhead_tokens < 0:
-            raise ValueError("per_part_output_overhead_tokens deve essere >= 0")
-        if self.min_chunk_tokens < 1:
-            raise ValueError("min_chunk_tokens deve essere >= 1")
-        if self.max_parts is not None and self.max_parts < 1:
-            raise ValueError("max_parts deve essere >= 1 o None")
+        _require_int("reserve_bytes", self.reserve_bytes)
+        if self.rss_limit_bytes is not None:
+            _require_int("rss_limit_bytes", self.rss_limit_bytes, minimo=1)
+        _require_int("per_part_output_overhead_tokens", self.per_part_output_overhead_tokens)
+        _require_int("min_chunk_tokens", self.min_chunk_tokens, minimo=1)
+        if self.max_parts is not None:
+            _require_int("max_parts", self.max_parts, minimo=1)
+        for name in ("psi_some_elevated_pct", "psi_some_high_pct",
+                     "psi_full_elevated_pct", "psi_full_high_pct"):
+            _require_number(name, getattr(self, name))
         if not (0.0 <= self.psi_some_elevated_pct < self.psi_some_high_pct <= 100.0):
             raise ValueError("Soglie psi_some non valide")
         if not (0.0 <= self.psi_full_elevated_pct < self.psi_full_high_pct <= 100.0):
             raise ValueError("Soglie psi_full non valide")
+        for name in ("psi_high_budget_factor", "psi_min_budget_factor"):
+            _require_number(name, getattr(self, name))
         if not (0.0 < self.psi_min_budget_factor <= self.psi_high_budget_factor <= 1.0):
             raise ValueError("Fattori budget PSI non validi")
+        for name in ("output_scales_with_parts", "psi_force_split_on_high",
+                     "psi_force_multi_part_on_critical", "consenti_degrado"):
+            if type(getattr(self, name)) is not bool:
+                raise TypeError(f"{name} deve essere un bool")
 
 
 @dataclass(frozen=True)
@@ -392,6 +628,26 @@ class ExecutionPlan:
     snapshot: MemorySnapshot
     psi_level: str = PsiLevel.NONE.value
     psi_budget_factor: float = 1.0
+    fattibile: bool = True
+    motivo_non_fattibile: str | None = None
+    politica: dict[str, Any] = field(default_factory=dict)
+    provenienza: dict[str, Any] = field(default_factory=dict)
+
+    def grezzo(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode.value, "num_parts": self.num_parts,
+            "budget_bytes": self.budget_bytes,
+            "whole_peak_bytes": self.whole_peak_bytes,
+            "per_part_peak_bytes": self.per_part_peak_bytes,
+            "prompt_tokens_per_part": self.prompt_tokens_per_part,
+            "output_tokens_per_part": self.output_tokens_per_part,
+            "degraded_mode": self.degraded_mode, "fattibile": self.fattibile,
+            "motivo_non_fattibile": self.motivo_non_fattibile,
+            "reason": self.reason, "psi_level": self.psi_level,
+            "psi_budget_factor": self.psi_budget_factor,
+            "politica": self.politica, "provenienza": self.provenienza,
+            "snapshot": self.snapshot.grezzo(),
+        }
 
 
 @dataclass(frozen=True)
@@ -499,6 +755,125 @@ def read_rss_status(path: str | os.PathLike[str] = DEFAULT_STATUS_PATH) -> dict[
     }
 
 
+class _MisuraPiccoRss:
+    """Stato della misura di picco RSS per il context manager misura_picco_rss."""
+
+    def __init__(self, status_path: str | os.PathLike[str], interval_seconds: float) -> None:
+        if (isinstance(interval_seconds, bool)
+                or not isinstance(interval_seconds, (int, float))
+                or not math.isfinite(interval_seconds) or interval_seconds <= 0):
+            raise ValueError("interval_seconds deve essere un numero finito > 0")
+        self._status_path = str(status_path)
+        self._interval = float(interval_seconds)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._campioni: list[int] = []
+        self._errori = 0
+        self._base: int | None = None
+        self._hwm_base: int | None = None
+        self._end: int | None = None
+        self._hwm_end: int | None = None
+        self._eccezione = False
+
+    def _leggi(self) -> dict[str, int | None] | None:
+        try:
+            return read_rss_status(self._status_path)
+        except (ProcReadError, OSError):
+            with self._lock:
+                self._errori += 1
+            return None
+
+    def _registra(self, raw: dict[str, int | None] | None) -> None:
+        if raw is None or raw["rss_bytes"] is None:
+            return
+        with self._lock:
+            self._campioni.append(int(raw["rss_bytes"]))
+
+    def _campiona(self) -> None:
+        while not self._stop.wait(self._interval):
+            self._registra(self._leggi())
+
+    def __enter__(self) -> "_MisuraPiccoRss":
+        raw = self._leggi()
+        if raw is not None:
+            self._base = raw["rss_bytes"]
+            self._hwm_base = raw["hwm_bytes"]
+        self._registra(raw)
+        self._thread = threading.Thread(target=self._campiona, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: type[BaseException] | None,
+                 exc: BaseException | None, tb: Any) -> bool:
+        raw = self._leggi()
+        if raw is not None:
+            self._end = raw["rss_bytes"]
+            self._hwm_end = raw["hwm_bytes"]
+        self._registra(raw)
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+        self._eccezione = exc_type is not None
+        return False
+
+    def to_dict(self) -> dict[str, Any]:
+        with self._lock:
+            campioni = list(self._campioni)
+            errori = self._errori
+        picco = max(campioni) if campioni else None
+        picco_da_hwm = False
+        # VmHWM cresciuto durante il blocco = picco kernel attribuibile;
+        # un HWM gia alto all'ingresso resta storico, non attribuito.
+        if (self._hwm_base is not None and self._hwm_end is not None
+                and self._hwm_end > self._hwm_base
+                and (picco is None or self._hwm_end > picco)):
+            picco = self._hwm_end
+            picco_da_hwm = True
+        delta = None
+        if self._base is not None and picco is not None:
+            delta = max(0, picco - self._base)
+        return {
+            "base_rss_bytes": self._base,
+            "peak_rss_bytes": picco,
+            "end_rss_bytes": self._end,
+            "delta_peak_bytes": delta,
+            "samples": len(campioni),
+            "errori_lettura": errori,
+            "interval_seconds": self._interval,
+            "source": f"{self._status_path} (VmRSS campionato + VmHWM)",
+            "scope": "processo_corrente",
+            "server_incluso": False,
+            "completo": not self._eccezione and len(campioni) > 0,
+            "hwm_base_bytes": self._hwm_base,
+            "hwm_end_bytes": self._hwm_end,
+            "picco_da_hwm": picco_da_hwm,
+        }
+
+
+def misura_picco_rss(
+    status_path: str | os.PathLike[str] = DEFAULT_STATUS_PATH,
+    interval_seconds: float = 0.01,
+) -> _MisuraPiccoRss:
+    """Context manager: misura il picco RSS del blocco, non il delta finale.
+
+    Un thread daemon campiona read_rss_status(status_path) ogni
+    interval_seconds (politica di campionamento dichiarata, deve essere
+    finito e > 0, altrimenti ValueError); prima lettura sincrona
+    all'ingresso, lettura finale sincrona all'uscita, poi stop/join del
+    thread. Letture fallite incrementano errori_lettura e non fermano il
+    worker; se il blocco solleva un'eccezione la misura e' incompleta
+    (completo=False) e l'eccezione si propaga invariata.
+
+    Scope: solo il processo corrente (Bocconcini/client); il server modello
+    separato (es. Kobold) NON e' incluso (server_incluso=False). Il
+    campionamento puo' perdere picchi piu' brevi dell'intervallo; un VmHWM
+    cresciuto durante il blocco copre il picco kernel anche se non campionato
+    (picco_da_hwm=True); un VmHWM gia alto all'ingresso non e' attribuito.
+    """
+    return _MisuraPiccoRss(status_path, interval_seconds)
+
+
 def parse_psi_memory(
     content: str,
     source: str = DEFAULT_PSI_MEMORY_PATH,
@@ -548,15 +923,32 @@ def read_memory_psi(
         content = Path(path).read_text(encoding="utf-8")
     except OSError:
         return None
-    return parse_psi_memory(content, source=str(path))
+    psi = parse_psi_memory(content, source=str(path))
+    if psi is None:
+        return None
+    return MemoryPsi(some=psi.some, full=psi.full, source=psi.source,
+                     timestamp=_utc_now_iso())
 
 
 def assess_psi_pressure(
     psi: MemoryPsi | None,
     config: PlannerConfig | None = None,
 ) -> PsiAssessment:
-    """Valuta il fattore di riduzione budget e il numero minimo di pezzi da PSI."""
+    """PSI come segnale: fattore budget con formula/ingressi dichiarati.
+
+    min_parts resta 1 salvo opt-in esplicito psi_force_* nella politica:
+    il numero di pezzi vero nasce in decide_execution_plan da
+    picco stimato / budget ridotto, non da un 2/3 universale.
+    Il pavimento psi_min_budget_factor e' politica dichiarata nel ritorno.
+    PSI assente: presente=False, fattore 1, mai uno zero finto.
+    """
     cfg = config or PlannerConfig()
+    politica = cfg.politica_dichiarata(
+        "chiamante" if config is not None else "default dichiarato")
+    formula = ("some_factor/full_factor lineari a tratti tra soglie politica; "
+               "budget_factor = max(psi_min_budget_factor, "
+               "min(1, max(min(some_factor, full_factor), "
+               "psi_high_budget_factor se some>=high o full>=high)))")
     if psi is None or (psi.some is None and psi.full is None):
         return PsiAssessment(
             level=PsiLevel.NONE,
@@ -564,7 +956,11 @@ def assess_psi_pressure(
             min_parts=1,
             some_pct=0.0,
             full_pct=0.0,
-            reason="PSI memoria non disponibile; decisione basata solo su RAM",
+            reason="PSI memoria assente (dichiarato); decisione basata solo su RAM",
+            presente=False,
+            formula=formula,
+            ingressi={"psi": None},
+            politica=politica,
         )
 
     some_pct = psi.some_peak_pct
@@ -601,6 +997,9 @@ def assess_psi_pressure(
         max(cfg.psi_min_budget_factor, min(1.0, max(min(some_factor, full_factor), cfg.psi_high_budget_factor if some_pct >= cfg.psi_some_high_pct or full_pct >= cfg.psi_full_high_pct else 0.0))),
         6,
     )
+    ingressi = {"some_pct": some_pct, "full_pct": full_pct,
+                "some_factor": some_factor, "full_factor": full_factor,
+                "psi": psi.grezzo()}
 
     if full_pct >= cfg.psi_full_high_pct:
         min_parts = (
@@ -616,8 +1015,9 @@ def assess_psi_pressure(
             full_pct=full_pct,
             reason=(
                 f"PSI memoria critico (full={full_pct:.2f}%, some={some_pct:.2f}%): "
-                f"budget x{budget_factor:.2f}"
+                f"budget x{budget_factor:.2f} (politica dichiarata)"
             ),
+            presente=True, formula=formula, ingressi=ingressi, politica=politica,
         )
 
     if some_pct >= cfg.psi_some_high_pct:
@@ -630,8 +1030,9 @@ def assess_psi_pressure(
             full_pct=full_pct,
             reason=(
                 f"PSI memoria alto (some={some_pct:.2f}%, full={full_pct:.2f}%): "
-                f"budget x{budget_factor:.2f}"
+                f"budget x{budget_factor:.2f} (politica dichiarata)"
             ),
+            presente=True, formula=formula, ingressi=ingressi, politica=politica,
         )
 
     if some_pct > cfg.psi_some_elevated_pct or full_pct > cfg.psi_full_elevated_pct:
@@ -643,8 +1044,9 @@ def assess_psi_pressure(
             full_pct=full_pct,
             reason=(
                 f"PSI memoria elevato (some={some_pct:.2f}%, full={full_pct:.2f}%): "
-                f"budget x{budget_factor:.2f}"
+                f"budget x{budget_factor:.2f} (politica dichiarata)"
             ),
+            presente=True, formula=formula, ingressi=ingressi, politica=politica,
         )
 
     return PsiAssessment(
@@ -654,18 +1056,129 @@ def assess_psi_pressure(
         some_pct=some_pct,
         full_pct=full_pct,
         reason=f"PSI memoria basso (some={some_pct:.2f}%, full={full_pct:.2f}%)",
+        presente=True, formula=formula, ingressi=ingressi, politica=politica,
     )
+
+
+def read_granted_memory(
+    cgroup_root: str | os.PathLike[str] = "/sys/fs/cgroup",
+    proc_cgroup_path: str | os.PathLike[str] = "/proc/self/cgroup",
+    android: bool | None = None,
+) -> dict[str, Any]:
+    """RAM concessa al processo via cgroup v2/v1, con fallback dichiarato.
+
+    v2: memory.max/memory.current ("max" = illimitato dichiarato); v1:
+    memory.limit_in_bytes/memory.usage_in_bytes (limite >= 2**62 = illimitato).
+    Quota non leggibile: presente=False e fallback /proc/meminfo dichiarato;
+    su Android il limite di processo non leggibile non viene inventato.
+    Uso non leggibile ma limite leggibile: uso/residua None dichiarati.
+    Ibrido (righe v2 e v1 memory insieme): candidati v2 poi v1, primo
+    limite leggibile vince con la sua versione.
+    """
+    if android is None:
+        android = (Path("/system/build.prop").exists()
+                   or "ANDROID_DATA" in os.environ or "ANDROID_ROOT" in os.environ)
+    android = bool(android)
+    fallback = "/proc/meminfo (fallback dichiarato)"
+    if android:
+        fallback = ("/proc/meminfo (fallback dichiarato; limite processo "
+                    "Android non leggibile, non inventato)")
+    esito: dict[str, Any] = {
+        "presente": False, "limite_bytes": None, "uso_bytes": None,
+        "residua_bytes": None, "sorgente": "non letta", "versione": None,
+        "percorso": None, "android": android, "fallback": fallback,
+        "timestamp": _utc_now_iso(), "errore": None,
+    }
+    try:
+        contenuto = Path(proc_cgroup_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        esito["errore"] = f"{proc_cgroup_path} non leggibile: {exc}"
+        return esito
+
+    # Ibrido Android-like: raccogli sia la riga v2 sia la v1 memory, senza
+    # break: i candidati v2 si provano prima, poi i v1.
+    v2_path: str | None = None
+    v1_path: str | None = None
+    for riga in contenuto.splitlines():
+        campi = riga.strip().split(":", 2)
+        if len(campi) != 3:
+            continue
+        gerarchia, controller, path = campi
+        if gerarchia == "0" and controller == "" and v2_path is None:
+            v2_path = path
+        if v1_path is None and "memory" in controller.split(","):
+            v1_path = path
+    if v2_path is None and v1_path is None:
+        esito["errore"] = f"nessuna riga cgroup v2/memory valida in {proc_cgroup_path}"
+        return esito
+
+    root = Path(cgroup_root)
+    candidati: list[tuple[Path, str, str, str]] = []
+    if v2_path is not None:
+        rel = v2_path.lstrip("/")
+        candidati.append((root / rel, "memory.max", "memory.current", "v2"))
+        if rel:
+            candidati.append((root, "memory.max", "memory.current", "v2"))
+    if v1_path is not None:
+        rel = v1_path.lstrip("/")
+        candidati.append((root / "memory" / rel, "memory.limit_in_bytes", "memory.usage_in_bytes", "v1"))
+        if rel:
+            candidati.append((root / "memory", "memory.limit_in_bytes", "memory.usage_in_bytes", "v1"))
+
+    for base, limite_file, uso_file, versione in candidati:
+        limite_path = base / limite_file
+        try:
+            raw = limite_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        uso_path = base / uso_file
+        uso: int | None = None
+        try:
+            uso = int(uso_path.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            uso = None
+        esito["presente"] = True
+        esito["versione"] = versione
+        esito["percorso"] = str(limite_path)
+        esito["sorgente"] = f"{limite_path} + {uso_path}"
+        esito["uso_bytes"] = uso
+        if raw == "max" or (versione == "v1" and raw.isdigit() and int(raw) >= 2**62):
+            esito["sorgente"] += " (illimitato dichiarato)"
+            return esito
+        try:
+            limite = int(raw)
+        except ValueError:
+            esito["presente"] = False
+            esito["errore"] = f"valore limite non valido in {limite_path}: {raw!r}"
+            return esito
+        esito["limite_bytes"] = limite
+        if uso is not None:
+            esito["residua_bytes"] = max(0, limite - uso)
+        else:
+            esito["errore"] = (f"uso non leggibile in {uso_path}: "
+                               "residua non calcolata, non inventata")
+        return esito
+
+    provate = "/".join(dict.fromkeys(c[3] for c in candidati))
+    esito["errore"] = f"quota cgroup {provate} non leggibile sotto {root}"
+    return esito
 
 
 def read_memory_snapshot(
     meminfo_path: str | os.PathLike[str] = DEFAULT_MEMINFO_PATH,
     status_path: str | os.PathLike[str] = DEFAULT_STATUS_PATH,
     psi_path: str | os.PathLike[str] | None = DEFAULT_PSI_MEMORY_PATH,
+    *,
+    cgroup_root: str | os.PathLike[str] = "/sys/fs/cgroup",
+    proc_cgroup_path: str | os.PathLike[str] = "/proc/self/cgroup",
+    android: bool | None = None,
 ) -> MemorySnapshot:
-    """Raccoglie un'istantanea completa da meminfo, status e PSI (se presente)."""
+    """Raccoglie un'istantanea completa da meminfo, status, PSI e quota cgroup."""
     mem = read_meminfo(meminfo_path)
     rss = read_rss_status(status_path)
     psi = read_memory_psi(psi_path) if psi_path is not None else None
+    quota = read_granted_memory(cgroup_root=cgroup_root,
+                                proc_cgroup_path=proc_cgroup_path, android=android)
     return MemorySnapshot(
         mem_total_bytes=mem["mem_total_bytes"],
         mem_available_bytes=mem["mem_available_bytes"],
@@ -674,16 +1187,100 @@ def read_memory_snapshot(
         rss_bytes=int(rss["rss_bytes"] or 0),
         hwm_bytes=rss["hwm_bytes"],
         psi=psi,
+        timestamp=_utc_now_iso(),
+        sorgenti={"meminfo": str(meminfo_path), "status": str(status_path),
+                  "psi": (str(psi_path) if psi is not None else
+                          "assente (non leggibile o non presente)"),
+                  "quota_concessa": quota["sorgente"]},
+        quota_concessa=quota,
     )
 
 
-def estimate_tokens(text: str, chars_per_token: float = 4.0) -> int:
-    """Stima deterministica dei token da una stringa di testo."""
-    if chars_per_token <= 0:
+def snapshot_ram_grezzo(
+    meminfo_path: str | os.PathLike[str] = DEFAULT_MEMINFO_PATH,
+    status_path: str | os.PathLike[str] = DEFAULT_STATUS_PATH,
+    psi_path: str | os.PathLike[str] | None = DEFAULT_PSI_MEMORY_PATH,
+    *,
+    cgroup_root: str | os.PathLike[str] = "/sys/fs/cgroup",
+    proc_cgroup_path: str | os.PathLike[str] = "/proc/self/cgroup",
+    android: bool | None = None,
+) -> dict[str, Any]:
+    """API pubblica: snapshot RAM/swap/RSS/HWM/PSI/quota grezzo con provenienza."""
+    return read_memory_snapshot(
+        meminfo_path, status_path, psi_path,
+        cgroup_root=cgroup_root, proc_cgroup_path=proc_cgroup_path,
+        android=android,
+    ).grezzo()
+
+
+# Un solo conteggio token: default dichiarato allineato a client._cpt("text").
+CPT_DEFAULT_DICHIARATO = 3.2
+
+
+def estimate_tokens_dettagliato(
+    text: str,
+    chars_per_token: float | None = None,
+    sorgente: str | None = None,
+) -> dict[str, Any]:
+    """Stima token con cpt e sorgente dichiarati (misurato o default)."""
+    if chars_per_token is None:
+        cpt, src = CPT_DEFAULT_DICHIARATO, sorgente or "default dichiarato (allineato client 3.2)"
+    else:
+        cpt, src = float(chars_per_token), sorgente or "dichiarato dal chiamante"
+    if cpt <= 0:
         raise ValueError("chars_per_token deve essere > 0")
-    if not text:
-        return 0
-    return max(1, int(math.ceil(len(text) / chars_per_token)))
+    valore = 0 if not text else max(1, int(math.ceil(len(text) / cpt)))
+    return {"valore": valore, "chars_per_token": cpt, "sorgente": src,
+            "formula": "ceil(len(testo) / chars_per_token)"}
+
+
+def estimate_tokens(text: str, chars_per_token: float | None = None) -> int:
+    """Stima token; cpt assente = default dichiarato 3.2 (come client)."""
+    return estimate_tokens_dettagliato(text, chars_per_token)["valore"]
+
+
+def compute_effective_budget_dettagliato(
+    snapshot: MemorySnapshot,
+    config: PlannerConfig | None = None,
+) -> dict[str, Any]:
+    """Budget foglia con formula, ingressi e politica dichiarati.
+
+    disponibile_effettiva = min(mem_available, quota_residua se nota):
+    senza quota leggibile il valore resta identico alla formula storica.
+    """
+    cfg = config or PlannerConfig()
+    quota = snapshot.quota_concessa or {}
+    quota_residua = quota.get("residua_bytes")
+    disponibile_effettiva = snapshot.mem_available_bytes
+    if quota_residua is not None:
+        disponibile_effettiva = min(snapshot.mem_available_bytes, quota_residua)
+    ram_budget = int(disponibile_effettiva * cfg.max_ram_fraction)
+    swap_budget = int(snapshot.swap_free_bytes * cfg.swap_weight)
+    psi_info = assess_psi_pressure(snapshot.psi, cfg)
+    scaled_budget = int((ram_budget + swap_budget) * psi_info.budget_factor)
+    budget = scaled_budget - cfg.reserve_bytes
+    rss_cap = None
+    if cfg.rss_limit_bytes is not None:
+        rss_cap = cfg.rss_limit_bytes - snapshot.rss_bytes
+        budget = min(budget, rss_cap)
+    return {
+        "valore": budget,
+        "formula": ("min(int((int(min(mem_available, quota_residua se nota)"
+                    "*max_ram_fraction) + "
+                    "int(swap_free*swap_weight)) * psi_budget_factor) "
+                    "- reserve_bytes, rss_limit - rss se presente)"),
+        "ingressi": {"mem_available_bytes": snapshot.mem_available_bytes,
+                     "quota_residua_bytes": quota_residua,
+                     "disponibile_effettiva_bytes": disponibile_effettiva,
+                     "quota_sorgente": quota.get("sorgente", "non letta"),
+                     "ram_budget": ram_budget, "swap_budget": swap_budget,
+                     "psi_budget_factor": psi_info.budget_factor,
+                     "psi_presente": psi_info.presente,
+                     "scaled_budget": scaled_budget,
+                     "reserve_bytes": cfg.reserve_bytes, "rss_cap": rss_cap},
+        "politica": cfg.politica_dichiarata(
+            "chiamante" if config is not None else "default dichiarato"),
+    }
 
 
 def compute_effective_budget_bytes(
@@ -691,15 +1288,7 @@ def compute_effective_budget_bytes(
     config: PlannerConfig | None = None,
 ) -> int:
     """Calcola il budget incrementale in byte disponibile per una foglia (RAM + PSI)."""
-    cfg = config or PlannerConfig()
-    ram_budget = int(snapshot.mem_available_bytes * cfg.max_ram_fraction)
-    swap_budget = int(snapshot.swap_free_bytes * cfg.swap_weight)
-    psi_info = assess_psi_pressure(snapshot.psi, cfg)
-    scaled_budget = int((ram_budget + swap_budget) * psi_info.budget_factor)
-    budget = scaled_budget - cfg.reserve_bytes
-    if cfg.rss_limit_bytes is not None:
-        budget = min(budget, cfg.rss_limit_bytes - snapshot.rss_bytes)
-    return budget
+    return compute_effective_budget_dettagliato(snapshot, config)["valore"]
 
 
 def _part_tokens(
@@ -725,12 +1314,16 @@ def decide_execution_plan(
     model: LeafCostModel | None = None,
     config: PlannerConfig | None = None,
     max_split_units: int | None = None,
+    consenti_degrado: bool | None = None,
 ) -> ExecutionPlan:
-    """Decide se eseguire intera, in 2 tempi o in piu pezzi usando RAM+PSI.
+    """Piano RAM+PSI con politica e provenienza dichiarate in ogni ritorno.
 
-    Garanzia: restituisce sempre un piano valido con num_parts >= 1 senza mai
-    rifiutare ne troncare l'input. Se la pressione RAM/PSI impedisce di rispettare
-    il budget o il numero minimo di pezzi, imposta degraded_mode=True.
+    Numero di pezzi da picco stimato / budget vero (PSI riduce il budget,
+    non impone un numero universale, salvo opt-in psi_force_*).
+    Budget <= 0, overhead che non entra, o picco sopra budget anche alla
+    divisione massima: fattibile=False con motivo, salvo degrado scelto
+    esplicitamente (consenti_degrado=True o config.consenti_degrado).
+    Mai troncamento dell'input.
     """
     if prompt_tokens < 0 or output_tokens < 0:
         raise ValueError("prompt_tokens e output_tokens devono essere >= 0")
@@ -739,33 +1332,74 @@ def decide_execution_plan(
 
     cost_model = model or LeafCostModel()
     cfg = config or PlannerConfig()
+    degrado = cfg.consenti_degrado if consenti_degrado is None else bool(consenti_degrado)
+    politica = cfg.politica_dichiarata(
+        "chiamante" if config is not None else "default dichiarato")
+    politica["consenti_degrado_effettivo"] = degrado
     psi_info = assess_psi_pressure(snapshot.psi, cfg)
-    budget = compute_effective_budget_bytes(snapshot, cfg)
+    budget_det = compute_effective_budget_dettagliato(snapshot, cfg)
+    budget = budget_det["valore"]
+    provenienza = {
+        "costo_foglia": cost_model.grezzo(),
+        "budget": budget_det,
+        "psi": {"presente": psi_info.presente, "level": psi_info.level.value,
+                "budget_factor": psi_info.budget_factor,
+                "min_parts": psi_info.min_parts, "formula": psi_info.formula,
+                "ingressi": psi_info.ingressi},
+        "snapshot": snapshot.grezzo(),
+    }
     psi_suffix = (
         f" [{psi_info.reason}]"
         if psi_info.level in (PsiLevel.ELEVATED, PsiLevel.HIGH, PsiLevel.CRITICAL)
         else ""
     )
 
-    whole_est = cost_model.estimate_peak(prompt_tokens, output_tokens)
-
-    if psi_info.min_parts <= 1 and budget > 0 and whole_est.estimated_peak_bytes <= budget:
+    def _plan(mode, num_parts, per_part_peak, p_tok, o_tok, degraded, reason,
+              fattibile=True, motivo=None):
         return ExecutionPlan(
-            mode=PlanMode.WHOLE,
-            num_parts=1,
-            budget_bytes=budget,
+            mode=mode, num_parts=num_parts, budget_bytes=budget,
             whole_peak_bytes=whole_est.estimated_peak_bytes,
-            per_part_peak_bytes=whole_est.estimated_peak_bytes,
-            prompt_tokens_per_part=prompt_tokens,
-            output_tokens_per_part=output_tokens,
-            degraded_mode=False,
-            reason=f"Picco stimato della foglia intera entro il budget disponibile{psi_suffix}",
-            snapshot=snapshot,
+            per_part_peak_bytes=per_part_peak,
+            prompt_tokens_per_part=p_tok, output_tokens_per_part=o_tok,
+            degraded_mode=degraded, reason=reason, snapshot=snapshot,
             psi_level=psi_info.level.value,
             psi_budget_factor=psi_info.budget_factor,
+            fattibile=fattibile, motivo_non_fattibile=motivo,
+            politica=politica, provenienza=provenienza,
         )
 
-    # Limite superiore sensato di partizione senza mai perdere unita.
+    whole_est = cost_model.estimate_peak(prompt_tokens, output_tokens)
+    min_overhead_peak = cost_model.estimate_peak(0, 0).estimated_peak_bytes
+
+    # Budget non positivo o overhead base che non entra: non fattibile
+    # dichiarato, salvo degrado esplicito del chiamante.
+    if budget <= 0 or min_overhead_peak > budget:
+        motivo = (f"budget_bytes={budget} (formula/ingressi in provenienza.budget), "
+                  f"picco overhead base={min_overhead_peak}: "
+                  + ("budget <= 0" if budget <= 0 else "overhead base oltre budget"))
+        token_cap = max(1, int(math.ceil(max(prompt_tokens, 1) / cfg.min_chunk_tokens)))
+        hard_cap = token_cap
+        if max_split_units is not None:
+            hard_cap = min(hard_cap, max_split_units)
+        if cfg.max_parts is not None:
+            hard_cap = min(hard_cap, cfg.max_parts)
+        hard_cap = max(1, hard_cap)
+        pn, on = _part_tokens(prompt_tokens, output_tokens, hard_cap, cfg)
+        estn = cost_model.estimate_peak(pn, on)
+        mode = (PlanMode.WHOLE if hard_cap == 1 else
+                PlanMode.TWO_PASS if hard_cap == 2 else PlanMode.MULTI_PART)
+        if degrado:
+            return _plan(mode, hard_cap, estn.estimated_peak_bytes, pn, on, True,
+                         f"Degrado scelto esplicitamente dal chiamante: {motivo}{psi_suffix}")
+        return _plan(mode, hard_cap, estn.estimated_peak_bytes, pn, on, False,
+                     f"Non fattibile dichiarato: {motivo}; degrado non scelto{psi_suffix}",
+                     fattibile=False, motivo=motivo)
+
+    if psi_info.min_parts <= 1 and whole_est.estimated_peak_bytes <= budget:
+        return _plan(PlanMode.WHOLE, 1, whole_est.estimated_peak_bytes,
+                     prompt_tokens, output_tokens, False,
+                     f"Picco stimato della foglia intera entro il budget disponibile{psi_suffix}")
+
     token_cap = max(1, int(math.ceil(max(prompt_tokens, 1) / cfg.min_chunk_tokens)))
     hard_cap = token_cap
     if max_split_units is not None:
@@ -775,151 +1409,69 @@ def decide_execution_plan(
     hard_cap = max(1, hard_cap)
 
     if hard_cap == 1:
-        return ExecutionPlan(
-            mode=PlanMode.WHOLE,
-            num_parts=1,
-            budget_bytes=budget,
-            whole_peak_bytes=whole_est.estimated_peak_bytes,
-            per_part_peak_bytes=whole_est.estimated_peak_bytes,
-            prompt_tokens_per_part=prompt_tokens,
-            output_tokens_per_part=output_tokens,
-            degraded_mode=True,
-            reason=f"Input indivisibile: eseguita intera in modalita degradata senza rifiuto{psi_suffix}",
-            snapshot=snapshot,
-            psi_level=psi_info.level.value,
-            psi_budget_factor=psi_info.budget_factor,
-        )
+        motivo = (f"input indivisibile, picco intero={whole_est.estimated_peak_bytes} "
+                  f"oltre budget={budget} o min_parts PSI={psi_info.min_parts}")
+        if degrado:
+            return _plan(PlanMode.WHOLE, 1, whole_est.estimated_peak_bytes,
+                         prompt_tokens, output_tokens, True,
+                         f"Degrado scelto esplicitamente dal chiamante: {motivo}{psi_suffix}")
+        return _plan(PlanMode.WHOLE, 1, whole_est.estimated_peak_bytes,
+                     prompt_tokens, output_tokens, False,
+                     f"Non fattibile dichiarato: {motivo}; degrado non scelto{psi_suffix}",
+                     fattibile=False, motivo=motivo)
 
-    # Prova prima 2 tempi (solo se PSI non richiede almeno 3 pezzi).
     p2, o2 = _part_tokens(prompt_tokens, output_tokens, 2, cfg)
     est2 = cost_model.estimate_peak(p2, o2)
-    if psi_info.min_parts <= 2 and budget > 0 and est2.estimated_peak_bytes <= budget:
-        if whole_est.estimated_peak_bytes > budget:
-            why = "Foglia intera oltre budget; divisione in 2 tempi sufficiente"
-        else:
-            why = "Pressione PSI alta: divisione cautelativa in 2 tempi"
-        return ExecutionPlan(
-            mode=PlanMode.TWO_PASS,
-            num_parts=2,
-            budget_bytes=budget,
-            whole_peak_bytes=whole_est.estimated_peak_bytes,
-            per_part_peak_bytes=est2.estimated_peak_bytes,
-            prompt_tokens_per_part=p2,
-            output_tokens_per_part=o2,
-            degraded_mode=False,
-            reason=f"{why}{psi_suffix}",
-            snapshot=snapshot,
-            psi_level=psi_info.level.value,
-            psi_budget_factor=psi_info.budget_factor,
-        )
+    if psi_info.min_parts <= 2 and est2.estimated_peak_bytes <= budget:
+        why = ("Foglia intera oltre budget; divisione in 2 tempi sufficiente"
+               if whole_est.estimated_peak_bytes > budget
+               else "Politica PSI opt-in: divisione cautelativa in 2 tempi")
+        return _plan(PlanMode.TWO_PASS, 2, est2.estimated_peak_bytes, p2, o2,
+                     False, f"{why}{psi_suffix}")
 
     if hard_cap == 2:
-        degraded = (
-            budget <= 0
-            or est2.estimated_peak_bytes > budget
-            or psi_info.min_parts > 2
-        )
-        return ExecutionPlan(
-            mode=PlanMode.TWO_PASS,
-            num_parts=2,
-            budget_bytes=budget,
-            whole_peak_bytes=whole_est.estimated_peak_bytes,
-            per_part_peak_bytes=est2.estimated_peak_bytes,
-            prompt_tokens_per_part=p2,
-            output_tokens_per_part=o2,
-            degraded_mode=degraded,
-            reason=(
-                "Limite massimo a 2 pezzi raggiunto; esecuzione in modalita degradata "
-                f"senza troncare{psi_suffix}"
-            ),
-            snapshot=snapshot,
-            psi_level=psi_info.level.value,
-            psi_budget_factor=psi_info.budget_factor,
-        )
+        motivo = (f"limite massimo a 2 pezzi, picco per pezzo={est2.estimated_peak_bytes} "
+                  f"oltre budget={budget} o min_parts PSI={psi_info.min_parts}")
+        if degrado:
+            return _plan(PlanMode.TWO_PASS, 2, est2.estimated_peak_bytes, p2, o2,
+                         True, f"Degrado scelto esplicitamente dal chiamante: {motivo}{psi_suffix}")
+        return _plan(PlanMode.TWO_PASS, 2, est2.estimated_peak_bytes, p2, o2,
+                     False, f"Non fattibile dichiarato: {motivo}; degrado non scelto{psi_suffix}",
+                     fattibile=False, motivo=motivo)
 
-    # Se il budget e <= 0 o nemmeno l'overhead base ci sta, si usa la granularita
-    # massima consentita (pezzi minimi) senza mai rifiutare ne troncare.
-    min_overhead_peak = cost_model.estimate_peak(0, 0).estimated_peak_bytes
-    if budget <= 0 or min_overhead_peak > budget:
-        pn, on = _part_tokens(prompt_tokens, output_tokens, hard_cap, cfg)
-        estn = cost_model.estimate_peak(pn, on)
-        return ExecutionPlan(
-            mode=PlanMode.TWO_PASS if hard_cap == 2 else PlanMode.MULTI_PART,
-            num_parts=hard_cap,
-            budget_bytes=budget,
-            whole_peak_bytes=whole_est.estimated_peak_bytes,
-            per_part_peak_bytes=estn.estimated_peak_bytes,
-            prompt_tokens_per_part=pn,
-            output_tokens_per_part=on,
-            degraded_mode=True,
-            reason=(
-                "Pressione RAM/PSI estrema: divisione nei pezzi minimi senza "
-                f"rifiutare ne troncare{psi_suffix}"
-            ),
-            snapshot=snapshot,
-            psi_level=psi_info.level.value,
-            psi_budget_factor=psi_info.budget_factor,
-        )
-
-    # Ricerca binaria del numero minimo di pezzi n in [3, hard_cap] che entra nel budget.
-    low, high = 3, hard_cap
+    # Ricerca binaria: minimo n in [max(3, min_parts), hard_cap] entro budget.
+    low, high = max(3, psi_info.min_parts), hard_cap
     best_n: int | None = None
     best_est: PeakEstimate | None = None
     best_tokens: tuple[int, int] = (0, 0)
-
     while low <= high:
         mid = (low + high) // 2
         pm, om = _part_tokens(prompt_tokens, output_tokens, mid, cfg)
         estm = cost_model.estimate_peak(pm, om)
         if estm.estimated_peak_bytes <= budget:
-            best_n = mid
-            best_est = estm
-            best_tokens = (pm, om)
+            best_n, best_est, best_tokens = mid, estm, (pm, om)
             high = mid - 1
         else:
             low = mid + 1
 
     if best_n is not None and best_est is not None:
-        why = (
-            f"Divisione adattiva in {best_n} pezzi entro il budget"
-            if psi_info.min_parts <= 2
-            else f"Pressione PSI critica: divisione cautelativa in {best_n} pezzi"
-        )
-        return ExecutionPlan(
-            mode=PlanMode.MULTI_PART,
-            num_parts=best_n,
-            budget_bytes=budget,
-            whole_peak_bytes=whole_est.estimated_peak_bytes,
-            per_part_peak_bytes=best_est.estimated_peak_bytes,
-            prompt_tokens_per_part=best_tokens[0],
-            output_tokens_per_part=best_tokens[1],
-            degraded_mode=False,
-            reason=f"{why}{psi_suffix}",
-            snapshot=snapshot,
-            psi_level=psi_info.level.value,
-            psi_budget_factor=psi_info.budget_factor,
-        )
+        why = (f"Divisione adattiva in {best_n} pezzi entro il budget "
+               f"(picco/budget, PSI fattore {psi_info.budget_factor})")
+        return _plan(PlanMode.MULTI_PART, best_n, best_est.estimated_peak_bytes,
+                     best_tokens[0], best_tokens[1], False, f"{why}{psi_suffix}")
 
-    # Nemmeno hard_cap rientra nel budget teorico: proseguiamo comunque senza rifiutare.
     pn, on = _part_tokens(prompt_tokens, output_tokens, hard_cap, cfg)
     estn = cost_model.estimate_peak(pn, on)
-    return ExecutionPlan(
-        mode=PlanMode.MULTI_PART,
-        num_parts=hard_cap,
-        budget_bytes=budget,
-        whole_peak_bytes=whole_est.estimated_peak_bytes,
-        per_part_peak_bytes=estn.estimated_peak_bytes,
-        prompt_tokens_per_part=pn,
-        output_tokens_per_part=on,
-        degraded_mode=True,
-        reason=(
-            f"Divisione massima in {hard_cap} pezzi applicata; stima per pezzo sopra budget "
-            f"ma esecuzione consentita senza rifiutare ne troncare{psi_suffix}"
-        ),
-        snapshot=snapshot,
-        psi_level=psi_info.level.value,
-        psi_budget_factor=psi_info.budget_factor,
-    )
+    motivo = (f"divisione massima {hard_cap} pezzi, picco per pezzo="
+              f"{estn.estimated_peak_bytes} oltre budget={budget}")
+    if degrado:
+        return _plan(PlanMode.MULTI_PART, hard_cap, estn.estimated_peak_bytes,
+                     pn, on, True,
+                     f"Degrado scelto esplicitamente dal chiamante: {motivo}{psi_suffix}")
+    return _plan(PlanMode.MULTI_PART, hard_cap, estn.estimated_peak_bytes,
+                 pn, on, False,
+                 f"Non fattibile dichiarato: {motivo}; degrado non scelto{psi_suffix}",
+                 fattibile=False, motivo=motivo)
 
 
 def split_items(items: Sequence[T], num_parts: int) -> list[list[T]]:
@@ -940,21 +1492,50 @@ def split_items(items: Sequence[T], num_parts: int) -> list[list[T]]:
     return parts
 
 
+# Evidenza dell'ultima chiamata a split_text (best-effort, politica dichiarata):
+# lunghezze reali, finestra calcolata, confine trovato/scartato e carattere.
+ultimo_split_confine: dict[str, Any] | None = None
+
+
 def split_text(text: str, num_parts: int) -> list[str]:
     """Partiziona un testo senza troncare ne scartare alcun carattere.
 
-    Proprieta garantita: "".join(split_text(text, n)) == text.
-    Quando possibile preferisce confini newline o spazio vicini al punto ideale.
+    Copertura totale garantita e verificata a ogni chiamata:
+    "".join(split_text(text, n)) == text (ogni taglio avanza di almeno 1
+    carattere, l'ultima parte prende tutto il residuo).
+    Quando possibile preferisce confini newline o spazio vicini al punto ideale:
+    finestra max(1, min(SPLIT_CONFINE_MAX_CHARS, lunghezza_parte // SPLIT_CONFINE_DIVISORE)),
+    politica locale dichiarata (64 caratteri, divisore 4), non misura; il minimo
+    1 e' strutturale. Evidenza dell'ultima chiamata nell'attributo di modulo
+    `ultimo_split_confine` (lunghezza parte reale, finestra con formula,
+    confine trovato/scartato e relativo carattere).
     """
+    global ultimo_split_confine
     if num_parts < 1:
         raise ValueError("num_parts deve essere >= 1")
+
+    politica = {
+        "max_chars": SPLIT_CONFINE_MAX_CHARS,
+        "divisore": SPLIT_CONFINE_DIVISORE,
+        "min_strutturale": 1,
+        "natura": "politica locale dichiarata, non misura",
+    }
     if num_parts == 1 or len(text) <= 1:
+        ultimo_split_confine = {
+            "lunghezza_testo": len(text),
+            "parti_richieste": num_parts,
+            "parti_effettive": 1,
+            "politica": politica,
+            "tagli": [],
+            "copertura_totale": True,
+        }
         return [text]
 
     actual_parts = min(num_parts, len(text))
     total_len = len(text)
     parts: list[str] = []
     start = 0
+    tagli: list[dict[str, Any]] = []
 
     for idx in range(actual_parts - 1):
         remaining_parts = actual_parts - idx
@@ -965,11 +1546,13 @@ def split_text(text: str, num_parts: int) -> list[str]:
         target = min(max_cut, max(min_cut, ideal))
 
         # Cerca un confine naturale in una finestra attorno al taglio ideale.
-        window = max(1, min(64, (remaining_len // remaining_parts) // 4))
+        lunghezza_parte = remaining_len // remaining_parts
+        window = max(1, min(SPLIT_CONFINE_MAX_CHARS, lunghezza_parte // SPLIT_CONFINE_DIVISORE))
         lo = max(min_cut, target - window)
         hi = min(max_cut, target + window)
 
         chosen = target
+        naturale = False
         for sep in ("\n", " ", "\t"):
             best_pos: int | None = None
             best_dist = window + 1
@@ -984,12 +1567,38 @@ def split_text(text: str, num_parts: int) -> list[str]:
                 pos = text.find(sep, pos + 1, hi)
             if best_pos is not None:
                 chosen = best_pos
+                naturale = True
                 break
 
+        tagli.append({
+            "indice": idx,
+            "lunghezza_restante": remaining_len,
+            "parti_restanti": remaining_parts,
+            "lunghezza_parte": lunghezza_parte,
+            "finestra": window,
+            "formula": "max(1, min(%d, (%d // %d) // %d)) = %d" % (
+                SPLIT_CONFINE_MAX_CHARS, remaining_len, remaining_parts,
+                SPLIT_CONFINE_DIVISORE, window),
+            "taglio_ideale": target,
+            "confine_scelto": chosen,
+            "confine_naturale_trovato": naturale,
+            "char_confine": text[chosen - 1],
+            "lunghezza_parte_reale": chosen - start,
+        })
         parts.append(text[start:chosen])
         start = chosen
 
     parts.append(text[start:])
+    if "".join(parts) != text:
+        raise RamGuardError("split_text: copertura totale violata (testo perso o duplicato)")
+    ultimo_split_confine = {
+        "lunghezza_testo": total_len,
+        "parti_richieste": num_parts,
+        "parti_effettive": actual_parts,
+        "politica": politica,
+        "tagli": tagli,
+        "copertura_totale": True,
+    }
     return parts
 
 
@@ -1080,10 +1689,16 @@ def merge_references(
 def build_work_parts(
     payloads: Sequence[Any],
     total_output_tokens: int = 0,
-    chars_per_token: float = 4.0,
+    chars_per_token: float | None = None,
     config: PlannerConfig | None = None,
 ) -> list[WorkPart]:
-    """Costruisce WorkPart con ID deterministici e hash SHA-256 per ogni payload."""
+    """Costruisce WorkPart con ID deterministici e hash SHA-256 per ogni payload.
+
+    Formato id congelato (idempotenza, punto 07y): part_id = p{index:06d}- +
+    prime HASH_PAYLOAD_ID_HEX (12) cifre hex dell'SHA-256 del payload = 48 bit.
+    Collisioni possibili ma dichiarate (formato storico, non tetto risorsa):
+    id/checkpoint esistenti restano validi. payload_sha256 resta l'hash intero.
+    """
     cfg = config or PlannerConfig()
     total = len(payloads)
     if total == 0:
@@ -1093,7 +1708,7 @@ def build_work_parts(
     for idx, payload in enumerate(payloads):
         serialized = payload if isinstance(payload, str) else _canonical_json(payload)
         payload_hash = _sha256_text(serialized)
-        part_id = f"p{idx:06d}-{payload_hash[:12]}"
+        part_id = f"p{idx:06d}-{payload_hash[:HASH_PAYLOAD_ID_HEX]}"
         p_tokens = estimate_tokens(serialized, chars_per_token=chars_per_token)
         if total == 1 or not cfg.output_scales_with_parts:
             o_tokens = total_output_tokens
@@ -1116,7 +1731,13 @@ def build_work_parts(
 
 
 def compute_job_id(parts: Sequence[WorkPart], namespace: str = "ram_guard") -> str:
-    """Calcola un job_id deterministico dal manifest dei pezzi."""
+    """Calcola un job_id deterministico dal manifest dei pezzi.
+
+    Formato id congelato (idempotenza, punto 07y): prime HASH_JOB_ID_HEX (24)
+    cifre hex dell'SHA-256 del manifest = 96 bit. Collisioni possibili ma
+    dichiarate (formato storico, non tetto risorsa): i job_id/checkpoint
+    esistenti restano validi e confrontabili.
+    """
     manifest = {
         "namespace": namespace,
         "total_parts": len(parts),
@@ -1129,7 +1750,7 @@ def compute_job_id(parts: Sequence[WorkPart], namespace: str = "ram_guard") -> s
             for part in parts
         ],
     }
-    return _sha256_text(_canonical_json(manifest))[:24]
+    return _sha256_text(_canonical_json(manifest))[:HASH_JOB_ID_HEX]
 
 
 def _checkpoint_integrity_hash(payload: Mapping[str, Any]) -> str:
@@ -1275,12 +1896,20 @@ class RemLock:
 
     Su piattaforme prive di `fcntl`, ripiega sulla creazione atomica
     `O_CREAT | O_EXCL` (senza rilascio automatico in caso di crash).
+
+    Politica host dichiarata (punto 07y, non misura): poll
+    DEFAULT_LOCK_POLL_INTERVAL_SECONDS (0.05 s); timeout default
+    LOCK_TIMEOUT_DEFAULT_SECONDS (0.0) = NESSUNA attesa: al primo conflitto
+    solleva subito LockAlreadyHeldError (fail-fast storico, comportamento
+    invariato; la scheda 07y lo descriveva come attesa infinita, discrepanza
+    dichiarata). Un timeout_seconds > 0 esplicito del chiamante abilita
+    l'attesa con poll fino alla scadenza: e' lo stop del chiamante.
     """
 
     def __init__(
         self,
         path: str | os.PathLike[str],
-        timeout_seconds: float = 0.0,
+        timeout_seconds: float = LOCK_TIMEOUT_DEFAULT_SECONDS,
         poll_interval_seconds: float = DEFAULT_LOCK_POLL_INTERVAL_SECONDS,
         owner: str | None = None,
         job_id: str | None = None,
@@ -1320,9 +1949,15 @@ class RemLock:
             job_id = holder.get("job_id")
             since = holder.get("acquired_at")
             return LockAlreadyHeldError(
-                f"Lock REM gia detenuto ({self.path}): pid={pid}, job_id={job_id}, since={since}"
+                f"Lock REM gia detenuto ({self.path}): pid={pid}, job_id={job_id}, since={since}; "
+                f"timeout_seconds={self.timeout_seconds} (politica host dichiarata: "
+                f"0 = nessuna attesa, errore immediato; >0 = attesa fino a scadenza)"
             )
-        return LockAlreadyHeldError(f"Lock REM gia detenuto ({self.path})")
+        return LockAlreadyHeldError(
+            f"Lock REM gia detenuto ({self.path}); "
+            f"timeout_seconds={self.timeout_seconds} (politica host dichiarata: "
+            f"0 = nessuna attesa, errore immediato; >0 = attesa fino a scadenza)"
+        )
 
     def acquire(self) -> RemLock:
         if self._fd is not None:
@@ -1451,7 +2086,7 @@ def _run_with_checkpoint_locked(
     status_path: str | os.PathLike[str],
     psi_path: str | os.PathLike[str] | None,
     snapshot: MemorySnapshot | None,
-    chars_per_token: float,
+    chars_per_token: float | None,
     namespace: str,
     plan_override: ExecutionPlan | None,
     active_lock: RemLock | None,
@@ -1487,6 +2122,11 @@ def _run_with_checkpoint_locked(
 
     if plan_override is not None:
         plan = plan_override
+        if not plan.fattibile and not cfg.consenti_degrado:
+            raise RamGuardError(
+                "Piano RAM/PSI non fattibile dichiarato: "
+                + str(plan.motivo_non_fattibile or plan.reason)
+                + "; degrado non scelto dal chiamante (consenti_degrado)")
     else:
         # Se riprendiamo un checkpoint compatibile gia avviato, manteniamo il suo num_parts
         # per garantire coerenza degli ID dei pezzi tra run interrotte e riprese.
@@ -1531,7 +2171,17 @@ def _run_with_checkpoint_locked(
                     snapshot=mem_snapshot,
                     psi_level=psi_info.level.value,
                     psi_budget_factor=psi_info.budget_factor,
+                    fattibile=plan.fattibile,
+                    motivo_non_fattibile=plan.motivo_non_fattibile,
+                    politica=plan.politica,
+                    provenienza=plan.provenienza,
                 )
+
+    if not plan.fattibile and not cfg.consenti_degrado:
+        raise RamGuardError(
+            "Piano RAM/PSI non fattibile dichiarato: "
+            + str(plan.motivo_non_fattibile or plan.reason)
+            + "; degrado non scelto dal chiamante (consenti_degrado)")
 
     if isinstance(text_or_items, str):
         raw_payloads: list[Any] = split_text(text_or_items, plan.num_parts)
@@ -1575,23 +2225,19 @@ def _run_with_checkpoint_locked(
             skipped_ids.append(part.part_id)
             continue
 
-        before_rss: int | None = None
+        misura = None
         if snapshot is None:
-            try:
-                before_rss = read_rss_status(status_path)["rss_bytes"]
-            except ProcReadError:
-                before_rss = None
-
-        outcome = _coerce_outcome(worker(part))
+            with misura_picco_rss(status_path=status_path) as misura:
+                outcome = _coerce_outcome(worker(part))
+        else:
+            outcome = _coerce_outcome(worker(part))
 
         observed_peak = outcome.observed_peak_bytes
-        if observed_peak is None and before_rss is not None:
-            try:
-                after_rss = read_rss_status(status_path)["rss_bytes"]
-                if after_rss is not None and after_rss > before_rss:
-                    observed_peak = int(after_rss - before_rss)
-            except ProcReadError:
-                pass
+        rss_peak = misura.to_dict() if misura is not None else None
+        if observed_peak is None and rss_peak is not None:
+            delta_picco = rss_peak["delta_peak_bytes"]
+            if delta_picco is not None and rss_peak["completo"]:
+                observed_peak = int(delta_picco)
 
         if observed_peak is not None and observed_peak >= 0:
             active_model = active_model.observe(
@@ -1607,6 +2253,7 @@ def _run_with_checkpoint_locked(
             "result": _canonicalize_value(outcome.result),
             "references": [_canonicalize_value(r) for r in outcome.references],
             "observed_peak_bytes": observed_peak,
+            "rss_peak": rss_peak,
             "completed_at": _utc_now_iso(),
         }
         executed_ids.append(part.part_id)
@@ -1670,12 +2317,12 @@ def run_with_checkpoint(
     status_path: str | os.PathLike[str] = DEFAULT_STATUS_PATH,
     psi_path: str | os.PathLike[str] | None = DEFAULT_PSI_MEMORY_PATH,
     snapshot: MemorySnapshot | None = None,
-    chars_per_token: float = 4.0,
+    chars_per_token: float | None = None,
     namespace: str = "ram_guard",
     plan_override: ExecutionPlan | None = None,
     lock_path: str | os.PathLike[str] | None = None,
     use_lock: bool = True,
-    lock_timeout_seconds: float = 0.0,
+    lock_timeout_seconds: float = LOCK_TIMEOUT_DEFAULT_SECONDS,
     lock_poll_interval_seconds: float = DEFAULT_LOCK_POLL_INTERVAL_SECONDS,
 ) -> ExecutionResult:
     """Pianifica (RAM+PSI), acquisisce lock REM esclusivo, esegue con checkpoint atomico e unisce.
@@ -1687,6 +2334,13 @@ def run_with_checkpoint(
     In caso di interruzione (eccezione o terminazione forzata del processo), tutti i
     pezzi gia completati restano salvati atomicamente e il kernel rilascia il lock.
     Una chiamata successiva riprende dal primo pezzo mancante senza duplicare esecuzioni.
+
+    Politica lock dichiarata (punto 07y, non misura): poll
+    DEFAULT_LOCK_POLL_INTERVAL_SECONDS (0.05 s); lock_timeout_seconds default
+    LOCK_TIMEOUT_DEFAULT_SECONDS (0.0) = nessuna attesa, LockAlreadyHeldError
+    immediato al primo conflitto (fail-fast storico, comportamento invariato).
+    Un lock_timeout_seconds > 0 esplicito abilita l'attesa fino a scadenza
+    (stop del chiamante).
     """
     cp_path = Path(checkpoint_path)
     if not use_lock:

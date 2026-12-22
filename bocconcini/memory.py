@@ -10,11 +10,261 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from .client import split_text, estimate_tokens, ModelError, _STRONG_ERROR_KINDS
-__all__ = ["DocNode", "DocTree", "TreeError", "etichetta", "naviga", "albero_codice", "trova_fatti", "prepara_albero_ricco", "matrioska_profile", "prepare_matrioska_tree", "calibra_navigazione"]
-_MAX_BACKUPS = 5
-_DIARY_KEEP = 500
-_ZIP_ABOVE = 100
+from .client import (split_text, estimate_tokens, ModelError, _STRONG_ERROR_KINDS,
+                     finestra_utilizzabile, CTX_MARGIN, OVERHEAD_MESSAGGIO_FALLBACK,
+                     TEMPERATURA_NAVIGA, TEMPERATURA_STEPWISE, _cpt)
+__all__ = ["DocNode", "DocTree", "TreeError", "etichetta", "naviga", "albero_codice", "trova_fatti", "prepara_albero_ricco", "matrioska_profile", "prepare_matrioska_tree", "calibra_navigazione",
+           "FATTI_TOKEN_PER_FATTO", "FATTO_MAX_CHAR", "FATTI_PARENT_FATTORE",
+           "VISTA_BUDGET_TOKEN_DEFAULT", "VISTA_RIGA_LABEL_MIN", "VISTA_RISERVATO_CHAR", "VISTA_LABEL_UTILE_MIN",
+           "ETICHETTA_SUMMARY_MAX", "ETICHETTA_LABEL_MAX", "ETICHETTA_NOMI_CODICE", "ETICHETTA_NUMERI", "ETICHETTA_TERMINI", "ETICHETTA_PAROLA_MIN_LETTERE",
+           "CODICE_LABEL_MAX", "CODICE_SUMMARY_MAX", "CODICE_CHIAMATE_MOSTRATE",
+           "NAVIGA_SOGLIA_EVICT", "NAVIGA_EVICT_A", "NAVIGA_RETRY_RISPOSTA_MAX_CHAR", "NAVIGA_RETRY_MAX_TOKENS",
+           "NAVIGA_CERCA_NODO_MAX_TURNO", "NAVIGA_RICERCA_LIMIT", "NAVIGA_CACHE_ID", "NAVIGA_NOMI_SUGGERITI", "NAVIGA_CANDIDATI_AMBIGUI",
+           "CERCA_LIMIT_DEFAULT", "CERCA_PUNTEGGIO_FRASE", "CERCA_PUNTEGGIO_NORMALIZZATA", "CERCA_OCCORRENZE_MAX",
+           "CERCA_PESO_FOGLIA", "CERCA_PESO_CONTENITORE", "CERCA_BONUS_FOGLIA", "CERCA_PREVIEW_MAX",
+           "CERCA_PREVIEW_PRIMA", "CERCA_PREVIEW_DOPO",
+           "EVICT_PREVIEW_MAX", "EVICT_PAROLA_MIN", "EVICT_STOPWORDS",
+           "CALIBRA_NAV_MAX_PROFONDITA", "CALIBRA_NAV_BUDGET_TOKEN", "CALIBRA_NAV_HOPS_EXTRA",
+           "STORAGE_MAX_BACKUPS", "STORAGE_DIARIO_RIGHE", "STORAGE_DETTAGLIO_MAX", "STORAGE_ZIP_SOGLIA_NODI", "STORAGE_STEM_MAX",
+           "FATTI_CONTESTO_PRIMA", "FATTI_CONTESTO_DOPO", "FATTI_FREQ_MAX_ALFANUM", "FATTI_FREQ_MIN", "FATTI_FREQ_DIVISORE",
+           "FATTI_CODICE_SEG_INIZIALE_MIN", "FATTI_CODICE_SEG_MIN", "FATTI_CODICE_SEG_MAX",
+           "FATTI_SIGLA_LETTERE_MIN", "FATTI_SIGLA_CIFRE_MIN", "FATTI_SIGLA_CIFRE_MAX",
+           "FATTI_NUMERO_CIFRE_MIN", "FATTI_NOME_PAROLA_MIN", "FATTI_CHIAVE_MIN",
+           "FATTI_VIRGOLETTE_MIN", "FATTI_VIRGOLETTE_MAX",
+           "FATTI_SIEVE_CONTESTO", "FATTI_SIEVE_PREFISSO_MIN", "FATTI_SIEVE_CIFRE_FORTE", "FATTI_SIEVE_CIFRE_MIN",
+           "ASK_WINDOWS_OUTPUT_MAX", "DEDUP_SOGLIA_OVERLAP", "HEADING_MAIUSCOLE_SOGLIA", "HEADING_PAROLE_MAX",
+           "PARTIAL_OCCORRENZE_MAX", "PARTIAL_HALF_DIVISORE", "PARTIAL_HALF_MIN", "PARTIAL_HALF_MAX",
+           "PARTIAL_TERMINE_RARO_MIN", "PARTIAL_PESO_RARO", "PARTIAL_PESO_DISTINCT",
+           "PARTIAL_BONUS_URL", "PARTIAL_BONUS_LOCALHOST", "PARTIAL_BONUS_PORTA", "PARTIAL_HITS_MAX",
+           "PARTIAL_RISULTATI_MIN", "PARTIAL_RISULTATI_MAX",
+           "FIND_WINDOWS_PAROLA_MIN", "FIND_WINDOWS_VICINATO_DIVISORE", "FIND_WINDOWS_BORDO_DIVISORE",
+           "FIND_WINDOWS_BORDO_MAX_CHAR", "FIND_WINDOWS_FALLBACK_RISULTATI",
+           "TARGET_ITEM_MIN", "TARGET_ITEM_MAX", "TARGET_MAX",
+           "TARGET_MODELLO_ITEM_MIN", "TARGET_MODELLO_ITEM_MAX", "TARGET_MODELLO_MAX_TOKENS",
+           "SCORE_PAROLA_MIN"]
+
+# --- Politica dichiarata (punto 07q, voci 5.17-5.20) -------------------------
+# Tetti di qualita' dell'indice, NON misure: valori storici invariati. Ogni
+# taglio e' contato e dichiarato (ultimo_fatti / ultima_etichetta /
+# ultimo_albero_codice / chiavi additive di vista): omesso != assente, il testo
+# integrale resta nel ramo su disco. Il cpt non e' duplicato: fonte unica
+# _cpt("text") in client.py (3.2, politica pessimistica dichiarata).
+FATTI_TOKEN_PER_FATTO = 4        # token/fatto nel tetto derivato dal profilo
+FATTO_MAX_CHAR = 80              # singolo fatto oltre questo tetto: accorciato
+FATTI_PARENT_FATTORE = 2         # fallback blocco parent: taglio a fattore*tetto
+VISTA_BUDGET_TOKEN_DEFAULT = None  # compatibilita': nessun default universale hardware
+VISTA_RIGA_LABEL_MIN = 80        # label nella riga minima di vista
+VISTA_RISERVATO_CHAR = 20        # margine riservato nella riga minima
+VISTA_LABEL_UTILE_MIN = 8        # sotto questo spazio utile: solo id+token
+ETICHETTA_SUMMARY_MAX = 160
+ETICHETTA_LABEL_MAX = 80
+ETICHETTA_NOMI_CODICE = 8        # nomi def/class mostrati in etichetta
+ETICHETTA_NUMERI = 8             # numeri distinti mostrati nel summary
+ETICHETTA_TERMINI = 6            # termini frequenti mostrati nel summary
+ETICHETTA_PAROLA_MIN_LETTERE = 5 # lunghezza minima parola contenutistica
+CODICE_LABEL_MAX = 110           # label/docstring in albero_codice
+CODICE_SUMMARY_MAX = 200         # summary in albero_codice
+CODICE_CHIAMATE_MOSTRATE = 8     # chiamate mostrate nel summary
+
+# --- Politica dichiarata (punto 07r, voci 5.24-5.26) -------------------------
+# Soglie e tetti di naviga, NON misure: valori storici invariati. Caratteri e
+# token NON sono equivalenti: il retry overflow li dichiara separati, con il
+# cpt usato per convertirli (fonte in meta). Ogni taglio e' contato e
+# dichiarato in meta: omesso != assente, il testo integrale resta su disco.
+NAVIGA_SOGLIA_EVICT = 0.90       # prompt oltre questa frazione del cognitivo: evict
+NAVIGA_EVICT_A = 0.70            # evict fino a questa frazione del cognitivo
+NAVIGA_RETRY_RISPOSTA_MAX_CHAR = 150  # caratteri chiesti nella risposta al retry overflow
+NAVIGA_RETRY_MAX_TOKENS = 150    # max_tokens del retry overflow (non convertito dai char)
+NAVIGA_CERCA_NODO_MAX_TURNO = 4  # chiamate cerca_nodo onorate per turno
+NAVIGA_RICERCA_LIMIT = 4         # limit della ricerca interna _cerca in naviga
+NAVIGA_CACHE_ID = 4              # id memorizzati per query nella cache ricerche
+NAVIGA_NOMI_SUGGERITI = 3        # nomi della domanda suggeriti nell'indice
+NAVIGA_CANDIDATI_AMBIGUI = 6     # candidati mostrati per un nome ambiguo
+
+# --- Politica dichiarata (punto 07s, voci 5.27-5.30) -------------------------
+# Tetti di ricerca/evict/calibrazione/storage, NON misure: valori storici
+# invariati. Omesso/tagliato != assente: i tagli sono contati e dichiarati
+# (ultimo_cerca / ultimo_evict + meta naviga / ultimo_calibra_navigazione /
+# chiavi additive del ritorno save). Il testo integrale resta su disco.
+CERCA_LIMIT_DEFAULT = 8          # default dichiarato di _cerca (naviga passa NAVIGA_RICERCA_LIMIT)
+CERCA_PUNTEGGIO_FRASE = 30       # frase esatta presente nel testo (lowercase)
+CERCA_PUNTEGGIO_NORMALIZZATA = 20  # frase normalizzata presente (>=3 caratteri)
+CERCA_OCCORRENZE_MAX = 5         # occorrenze di una parola contate fino a qui
+CERCA_PESO_FOGLIA = 2            # peso occorrenze in una foglia
+CERCA_PESO_CONTENITORE = 1       # peso occorrenze in un contenitore
+CERCA_BONUS_FOGLIA = 5           # bonus perche' aprire un contenitore brucia un passo
+CERCA_PREVIEW_MAX = 160          # caratteri di preview per candidato
+CERCA_PREVIEW_PRIMA = CERCA_PREVIEW_MAX // 3            # ~53 char prima del match
+CERCA_PREVIEW_DOPO = CERCA_PREVIEW_MAX - CERCA_PREVIEW_MAX // 3  # ~107 dopo
+EVICT_PREVIEW_MAX = 120          # caratteri di preview nello stub senza domanda
+EVICT_PAROLA_MIN = 3             # lunghezza minima parola della domanda/ramo
+# Stopword dello stub: politica di lingua dichiarata (lista storica invariata).
+EVICT_STOPWORDS = frozenset("""nel nella nelle nei negli con sono qui
+che per non una uno della delle del dei
+gli questo questa quello quella fare avere
+essere tipo cosa come dove quando anche solo
+tutto molto piu ora mai the and for with
+from this that what which has have been
+will would python file testo codice funzione""".split())
+_EVICT_PAROLA = re.compile(r"[A-Za-zÀ-ÿ0-9_]{%d,}" % EVICT_PAROLA_MIN)
+CALIBRA_NAV_MAX_PROFONDITA = 10  # tetto strumento della misura, non capacita' del modello
+CALIBRA_NAV_BUDGET_TOKEN = 1500  # budget per naviga durante la calibrazione
+CALIBRA_NAV_HOPS_EXTRA = 2       # max_hops derivato: profondita' + questo extra
+STORAGE_MAX_BACKUPS = 5          # versioni precedenti tenute in _backup
+STORAGE_DIARIO_RIGHE = 500       # righe di diario.json tenute alla rotazione
+STORAGE_DETTAGLIO_MAX = 400      # caratteri di detail per riga di diario
+STORAGE_ZIP_SOGLIA_NODI = 100    # sopra questa soglia di nodi reali: chunks.zip
+STORAGE_STEM_MAX = 48            # caratteri di stem dell'id nel nome file (hash a parte)
+
+# --- Politica dichiarata (punto 07t, voci 6.1-6.6) ---------------------------
+# Contesto, frequenze e lunghezze dei pattern fatti, cap output delle finestre,
+# soglia dedup e soglie heading: NON misure, valori storici invariati. Ogni
+# scarto/taglio e' contato e dichiarato (ultimo_trova_fatti / ultimo_ask_windows
+# / ultimo_dedup): scartato != assente, il testo integrale resta su disco.
+FATTI_CONTESTO_PRIMA = 90        # caratteri di contesto prima del match (6.1)
+FATTI_CONTESTO_DOPO = 40         # caratteri di contesto dopo il match (6.1)
+FATTI_FREQ_MAX_ALFANUM = 999999  # frequenza massima dei valori alfanumerici (6.2)
+FATTI_FREQ_MIN = 10              # pavimento della frequenza massima non alfanumerica
+FATTI_FREQ_DIVISORE = 1000       # max(FATTI_FREQ_MIN, len(testo)//FATTI_FREQ_DIVISORE)
+FATTI_CODICE_SEG_INIZIALE_MIN = 2  # primo segmento alfanumerico di un codice (6.3)
+FATTI_CODICE_SEG_MIN = 1         # segmento dopo -/_ : lunghezza minima
+FATTI_CODICE_SEG_MAX = 8         # segmento dopo -/_ : lunghezza massima
+FATTI_SIGLA_LETTERE_MIN = 3      # sigla: lettere maiuscole minime
+FATTI_SIGLA_CIFRE_MIN = 1        # sigla: cifre minime
+FATTI_SIGLA_CIFRE_MAX = 6        # sigla: cifre massime
+FATTI_NUMERO_CIFRE_MIN = 4       # numero: cifre minime
+FATTI_NOME_PAROLA_MIN = 3        # nome: lettere minime per parola (1 maiuscola + resto)
+FATTI_CHIAVE_MIN = 16            # chiave: caratteri minimi
+FATTI_VIRGOLETTE_MIN = 3         # virgolette: caratteri minimi del contenuto
+FATTI_VIRGOLETTE_MAX = 60        # virgolette: caratteri massimi del contenuto
+FATTI_SIEVE_CONTESTO = 40        # sieve: contesto +- intorno al codice
+FATTI_SIEVE_PREFISSO_MIN = 2     # sieve: lettere minime del prefisso di sole lettere
+FATTI_SIEVE_CIFRE_FORTE = 3      # sieve: cifre che bastano da sole (bypass/fallback)
+FATTI_SIEVE_CIFRE_MIN = 1        # sieve: cifre richieste con contesto/prefisso non tecnico
+ASK_WINDOWS_OUTPUT_MAX = None    # nessun cap output universale (6.4); nome mantenuto per compatibilita' import
+DEDUP_SOGLIA_OVERLAP = 0.5       # soglia overlap dedup (6.5), fuori dal percorso stepwise
+HEADING_MAIUSCOLE_SOGLIA = 0.90  # heading: frazione di lettere maiuscole (6.6)
+HEADING_PAROLE_MAX = 3           # heading: parole massime
+
+# --- Coefficienti profilo Matrioska: POLITICA dichiarata, non misure -------
+# Frazioni/divisori storici invariati, in attesa della curva misurata di
+# calibra_navigazione: NON sono misure hardware e non vanno spacciati tali.
+# Configurabili per chiamata via matrioska_profile(politica={...}) validato;
+# provenienza/sorgente dichiarate in derivato e politica_profilo.
+# window_max_chars NON e' piu' usable*2 (cpt implicito 2): budget finestra
+# in TOKEN (usable//PROFILO_WINDOW_TOKEN_DIVISORE, politica) convertito in
+# caratteri col cpt MISURATO/dichiarato; cpt assente/scartato => None
+# dichiarato (ask_stepwise non fattibile senza window esplicito).
+PROFILO_INDEX_DIVISORE = 4
+PROFILO_ANSWER_DIVISORE = 4
+PROFILO_MARGINE_DIVISORE = 10
+PROFILO_TOKEN_PER_FATTO = 120
+PROFILO_ROW_BASE = 28
+PROFILO_ROW_PER_FATTO = 4
+PROFILO_HOPS_BASE = 1
+PROFILO_HOPS_DIVISORE = 1000
+PROFILO_CALLS_BASE = 1
+PROFILO_CALLS_DIVISORE = 3000
+PROFILO_WINDOWS_DIVISORE = 200
+PROFILO_WINDOW_TOKEN_DIVISORE = 2
+_PROFILO_POLITICA_DEFAULT = {
+    "index_divisore": PROFILO_INDEX_DIVISORE,
+    "answer_divisore": PROFILO_ANSWER_DIVISORE,
+    "margine_divisore": PROFILO_MARGINE_DIVISORE,
+    "token_per_fatto": PROFILO_TOKEN_PER_FATTO,
+    "row_base": PROFILO_ROW_BASE,
+    "row_per_fatto": PROFILO_ROW_PER_FATTO,
+    "hops_base": PROFILO_HOPS_BASE,
+    "hops_divisore": PROFILO_HOPS_DIVISORE,
+    "calls_base": PROFILO_CALLS_BASE,
+    "calls_divisore": PROFILO_CALLS_DIVISORE,
+    "windows_divisore": PROFILO_WINDOWS_DIVISORE,
+    "window_token_divisore": PROFILO_WINDOW_TOKEN_DIVISORE,
+}
+_PROFILO_POLITICA_ZERO_OK = frozenset({"row_base", "row_per_fatto", "hops_base", "calls_base"})
+
+def _valida_politica_profilo(politica):
+    """(politica completa, sorgente). Chiavi ignote/valori non int veri o
+    fuori intervallo: ValueError dichiarato, nessuna coercion silenziosa."""
+    if politica is None:
+        return dict(_PROFILO_POLITICA_DEFAULT), "default politica dichiarata"
+    if not isinstance(politica, dict):
+        raise ValueError("politica profilo: atteso dict o None, ricevuto %r" % (politica,))
+    ignote = sorted(set(politica) - set(_PROFILO_POLITICA_DEFAULT))
+    if ignote:
+        raise ValueError("politica profilo: chiavi ignote %s (note: %s)"
+                         % (", ".join(ignote), ", ".join(sorted(_PROFILO_POLITICA_DEFAULT))))
+    out = dict(_PROFILO_POLITICA_DEFAULT)
+    for k, v in politica.items():
+        minimo = 0 if k in _PROFILO_POLITICA_ZERO_OK else 1
+        if isinstance(v, bool) or not isinstance(v, int) or v < minimo:
+            raise ValueError("politica profilo: %s=%r non valido (int vero >= %d)"
+                             % (k, v, minimo))
+        out[k] = v
+    return out, "parametro politica (override su default dichiarata)"
+
+def _cpt_valido(v):
+    """cpt fisico: numero vero finito > 0 (bool mai misura). None se invalido."""
+    import math
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if math.isfinite(f) and f > 0 else None
+
+# --- Politica dichiarata (punto 07u, voci 6.7-6.11) --------------------------
+# Tetti di finestre parziali/fuzzy, target e score: NON misure, valori storici
+# invariati. Tagliato/scartato != assente: i conteggi sono dichiarati negli
+# attributi modulo ultimo_partial_windows / ultimo_find_windows / ultimo_target
+# / ultimo_score_finestre. Il testo integrale resta su disco.
+PARTIAL_OCCORRENZE_MAX = 200     # occorrenze contate per termine (6.7)
+PARTIAL_HALF_DIVISORE = 2        # half = max(MIN, min(MAX, rc // divisore))
+PARTIAL_HALF_MIN = 200           # pavimento half: politica dichiarata, non misura
+PARTIAL_HALF_MAX = 600           # tetto half: politica dichiarata, non misura
+PARTIAL_TERMINE_RARO_MIN = 8     # lunghezza minima di un termine "raro"
+PARTIAL_PESO_RARO = 2            # peso per termine raro presente
+PARTIAL_PESO_DISTINCT = 10       # peso per termine distinto presente
+PARTIAL_BONUS_URL = 15           # bonus assegnazione con URL http(s)
+PARTIAL_BONUS_LOCALHOST = 20     # bonus 127.0.0.1 / localhost nella finestra
+PARTIAL_BONUS_PORTA = 5          # bonus porta numerica :NN..NNNNN
+PARTIAL_HITS_MAX = 20            # cap del contributo delle occorrenze totali
+PARTIAL_RISULTATI_MIN = 1        # risultati = max(MIN, min(MAX, per_target))
+PARTIAL_RISULTATI_MAX = 4        # tetto risultati per target
+FIND_WINDOWS_PAROLA_MIN = 3      # lunghezza minima parola fuzzy (6.8)
+FIND_WINDOWS_VICINATO_DIVISORE = 32  # vicinato fuzzy: rc // divisore per lato
+FIND_WINDOWS_BORDO_DIVISORE = 64     # ricerca spazio al bordo: rc // divisore
+FIND_WINDOWS_BORDO_MAX_CHAR = 40     # spazio accettato entro questi char dal bordo
+FIND_WINDOWS_FALLBACK_RISULTATI = 3  # finestre del canale tenute accanto al fallback parziale
+TARGET_ITEM_MIN = 3              # item deterministico: caratteri minimi (6.9)
+TARGET_ITEM_MAX = 120            # item deterministico: caratteri massimi
+TARGET_MAX = 8                   # target massimi (deterministici e da modello)
+TARGET_MODELLO_ITEM_MIN = 3      # item da modello: caratteri minimi
+TARGET_MODELLO_ITEM_MAX = 40     # item da modello: caratteri massimi
+TARGET_MODELLO_MAX_TOKENS = 60   # max_tokens della chiamata elenco al modello
+SCORE_PAROLA_MIN = 4             # parola minima della query nello score (6.11)
+
+# Evidenza additiva dell'ultima operazione (ATTRIBUTO, non ritorno: le firme e
+# le chiavi esistenti non cambiano). Lettura: bocconcini.memory.ultimo_fatti ecc.
+ultimo_fatti: Dict[str, Any] = {}
+ultimo_cerca: Dict[str, Any] = {}
+ultimo_evict: Dict[str, Any] = {}
+ultimo_calibra_navigazione: Dict[str, Any] = {}
+ultimo_storage: Dict[str, Any] = {}
+ultimo_trova_fatti: Dict[str, Any] = {}
+ultimo_ask_windows: Dict[str, Any] = {}
+ultimo_dedup: Dict[str, Any] = {}
+ultimo_partial_windows: Dict[str, Any] = {}
+ultimo_find_windows: Dict[str, Any] = {}
+ultimo_target: Dict[str, Any] = {}
+ultimo_score_finestre: Dict[str, Any] = {}
+ultima_etichetta: Dict[str, Any] = {}
+ultimo_albero_codice: Dict[str, Any] = {
+    "chiamate_omesse": 0, "chiamate_non_nodi": 0,
+    "label_tagliate_char": 0, "docstring_tagliate_char": 0, "summary_tagliate_char": 0,
+}
+# Alias storici privati (valore unico nelle costanti STORAGE_* dichiarate).
+_MAX_BACKUPS = STORAGE_MAX_BACKUPS
+_DIARY_KEEP = STORAGE_DIARIO_RIGHE
+_ZIP_ABOVE = STORAGE_ZIP_SOGLIA_NODI
 
 
 class TreeError(RuntimeError):
@@ -37,7 +287,7 @@ _SAFE = re.compile(r"[^A-Za-z0-9_\-]+")
 def _key(node_id: str) -> str:
     """Safe for the filesystem AND collision-free: ids that sanitize alike differ in the hash."""
     raw = str(node_id or "")
-    stem = _SAFE.sub("_", raw.strip())[:48] or "nodo"
+    stem = _SAFE.sub("_", raw.strip())[:STORAGE_STEM_MAX] or "nodo"
     return "%s_%s" % (stem, hashlib.blake2b(raw.encode("utf-8", "replace"), digest_size=4).hexdigest())
 
 
@@ -48,6 +298,29 @@ def _walk(nodes: List[DocNode]) -> Iterator[DocNode]:
         yield n
         if n.children:
             stack.extend(n.children[::-1])
+
+
+def _risolvi_budget_vista(budget_tokens, client):
+    """parametro esplicito > client.working_budget(). Nessun default universale:
+    senza sorgente valida ValueError non fattibile dichiarato, mai 1200 inventato."""
+    if budget_tokens is not None:
+        if isinstance(budget_tokens, bool) or not isinstance(budget_tokens, int) or budget_tokens <= 0:
+            raise ValueError("budget vista non valido da parametro budget_tokens=: %r "
+                             "(serve un int > 0)" % (budget_tokens,))
+        return budget_tokens, "parametro"
+    fn = getattr(client, "working_budget", None) if client is not None else None
+    if callable(fn):
+        try:
+            wb = fn()
+        except Exception as exc:
+            raise ValueError("budget vista non risolto: client.working_budget() ha "
+                             "sollevato %s: %s" % (type(exc).__name__, exc)) from exc
+        if isinstance(wb, bool) or not isinstance(wb, int) or wb <= 0:
+            raise ValueError("budget vista non valido da client.working_budget(): %r "
+                             "(serve un int > 0)" % (wb,))
+        return wb, "client.working_budget()"
+    raise ValueError("budget vista non fattibile: nessun default universale hardware. "
+                     "Passa budget_tokens= oppure client= con working_budget() calibrato")
 
 
 class DocTree:
@@ -65,10 +338,18 @@ class DocTree:
             rows = json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
             if not isinstance(rows, list):
                 rows = []
-            rows.append({"at": time.time(), "action": action, "session": session, "detail": detail[:400]})
+            rows.append({"at": time.time(), "action": action, "session": session,
+                         "detail": detail[:STORAGE_DETTAGLIO_MAX]})
             tmp = f.with_name(f.name + ".tmp")
-            tmp.write_text(json.dumps(rows[-_DIARY_KEEP:], ensure_ascii=False), encoding="utf-8")
+            kept = rows[-STORAGE_DIARIO_RIGHE:]
+            tmp.write_text(json.dumps(kept, ensure_ascii=False), encoding="utf-8")
             os.replace(str(tmp), str(f))
+            # Evidenza additiva (punto 07s): tagli di diario dichiarati, non silenti.
+            ultimo_storage["diario"] = {
+                "righe_totali": len(rows), "righe_tenute": len(kept),
+                "righe_omesse": len(rows) - len(kept),
+                "dettaglio_tagliato_char": max(0, len(detail) - STORAGE_DETTAGLIO_MAX),
+                "righe_max": STORAGE_DIARIO_RIGHE, "dettaglio_max_char": STORAGE_DETTAGLIO_MAX}
         except Exception:
             pass
 
@@ -86,8 +367,13 @@ class DocTree:
             dest = bdir / ("%s_%d" % (stem, i))
         shutil.move(str(d), str(dest))
         old = sorted(bdir.iterdir(), key=lambda q: q.stat().st_mtime)
-        for q in old[:-_MAX_BACKUPS]:
+        rimossi = old[:-STORAGE_MAX_BACKUPS]
+        for q in rimossi:
             shutil.rmtree(q, ignore_errors=True)
+        # Evidenza additiva (punto 07s): rotazione backup dichiarata.
+        ultimo_storage["backup"] = {
+            "backup_totali": len(old), "backup_tenuti": len(old) - len(rimossi),
+            "backup_rimossi": len(rimossi), "backup_max": STORAGE_MAX_BACKUPS}
         return dest
 
     @staticmethod
@@ -110,7 +396,7 @@ class DocTree:
         stage = d.with_name(d.name + ".new")
         shutil.rmtree(stage, ignore_errors=True)
         stage.mkdir(parents=True, exist_ok=True)
-        mode = "zip" if len(nodes) > _ZIP_ABOVE else "singoli"
+        mode = "zip" if len(nodes) > STORAGE_ZIP_SOGLIA_NODI else "singoli"
         try:
             if mode == "zip":
                 with zipfile.ZipFile(stage / "chunks.zip", "w", compression=zipfile.ZIP_DEFLATED) as z:
@@ -147,7 +433,11 @@ class DocTree:
         self._idx_cache.pop(str(d), None)
         self.index(session)
         self._diary("save", session, "%d nodi, mode %s" % (len(nodes), mode))
-        return {"nodes": len(nodes), "mode": mode, "dir": str(d)}
+        # Evidenza additiva (punto 07s): soglia zip politica dichiarata, nodi
+        # reali contati; 101 nodi -> zip, 100 -> singoli (decisione invariata).
+        return {"nodes": len(nodes), "mode": mode, "dir": str(d),
+                "soglia_zip_nodi": STORAGE_ZIP_SOGLIA_NODI,
+                "nodi_oltre_soglia_zip": max(0, len(nodes) - STORAGE_ZIP_SOGLIA_NODI)}
 
     def index(self, session: str) -> Dict[str, Any]:
         d = self._dir(session)
@@ -205,14 +495,21 @@ class DocTree:
                 return got, gp
         return None, []
 
-    def vista(self, session: str, node_id: Optional[str] = None, budget_tokens: int = 1200,
-              chars_per_token: float = 3.2, offset: int = 0) -> Dict[str, Any]:
+    def vista(self, session: str, node_id: Optional[str] = None, budget_tokens: Optional[int] = None,
+              client: Any = None, chars_per_token: float = _cpt("text"), offset: int = 0) -> Dict[str, Any]:
         """ONE level of the tree, sized to fit the prompt budget. Python informs.
 
         Shows the children of ``node_id`` (the roots when None) with their labels.
         What does not fit is COUNTED and declared, never silently dropped, and
         ``next_offset`` lets the model ask for the following page.
+
+        Budget: nessun default universale hardware. ``budget_tokens=``
+        esplicito validato ("parametro") > ``client.working_budget()``;
+        senza sorgente valida ValueError non fattibile dichiarato.
+        Evidenza additiva: budget_tokens/chars_per_token usati,
+        sorgente_budget/sorgente_cpt, righe_tagliate.
         """
+        budget_tokens, sorgente_budget = _risolvi_budget_vista(budget_tokens, client)
         roots = self.index(session).get("nodes") or []
         path: List[str] = []
         level = roots
@@ -230,6 +527,7 @@ class DocTree:
         i = min(max(0, int(offset)), len(level))
         first = i
         ridotto = False
+        righe_tagliate = 0
         while i < len(level):
             n = level[i]
             row = "- id=%s | %s" % (n["id"], n.get("label") or "")
@@ -240,11 +538,13 @@ class DocTree:
                 row = _riga_min(n, cap - used - 1)
                 if used + len(row) + 1 > cap:
                     break
+                righe_tagliate += 1
             elif used + len(row) + 1 > cap:
                 if i > first:
                     break
                 row = _riga_min(n, cap - used - 1)
                 ridotto = True
+                righe_tagliate += 1
             rows.append(row)
             used += len(row) + 1
             i += 1
@@ -253,7 +553,11 @@ class DocTree:
             rows.append("[%d rami di questo livello non mostrati: offset=%d per la pagina successiva]" % (left, i))
         return {"text": head + "\n" + "\n".join(rows), "shown": len(rows) - (1 if left else 0),
                 "omitted": left, "level_size": len(level), "next_offset": i if left else None,
-                "path": list(path)}
+                "path": list(path),
+                "budget_tokens": int(budget_tokens), "chars_per_token": float(chars_per_token),
+                "sorgente_budget": sorgente_budget,
+                "sorgente_cpt": "default_dichiarato" if chars_per_token == _cpt("text") else "chiamante",
+                "righe_tagliate": righe_tagliate}
 
 
 _STOP_ETICHETTA = frozenset("""anche allora altro alcuni alcune ancora appena avere circa come contro cosa
@@ -265,21 +569,36 @@ these those things through thus were what when where which while will with would
 def _riga_min(n, spazio):
     base = "- id=%s" % n["id"]
     tail = " | %d token%s" % (int(n.get("tokens") or 0), ", ha figli" if n.get("children") else "")
-    lab = str(n.get("label") or "")[:80]
-    room = spazio - len(base) - len(tail) - 20
-    if room < 8 or not lab:
+    lab = str(n.get("label") or "")[:VISTA_RIGA_LABEL_MIN]
+    room = spazio - len(base) - len(tail) - VISTA_RISERVATO_CHAR
+    if room < VISTA_LABEL_UTILE_MIN or not lab:
         return base + tail + " [indice ridotto]"
     return base + " | " + lab[:room] + tail + " [indice ridotto]"
 
 
-def etichetta(text: str, name: str = "", max_len: int = 160) -> Dict[str, str]:
+_PAROLA_ETICHETTA = re.compile("[A-Za-zÀ-ÿ]{%d,}" % ETICHETTA_PAROLA_MIN_LETTERE)
+
+
+def etichetta(text: str, name: str = "", max_len: int = ETICHETTA_SUMMARY_MAX) -> Dict[str, str]:
     """What Python can state about a branch WITHOUT inventing anything.
 
     Code: the top-level def/class names (ast). Prose: first line, the numbers it
     contains, and its most frequent content words. No model call, no guessing.
+
+    I tetti ETICHETTA_* sono politica dichiarata, non misura. Cio' che non
+    entra e' contato in ``ultima_etichetta`` (nomi_omessi, numeri_omessi,
+    termini_omessi, label_tagliata_char, summary_tagliata_char, max_len e
+    sorgente): omesso dichiarato != assente, il testo integrale resta su disco.
+    Per il codice i termini frequenti non sono mostrati: tutti contati omessi.
     """
+    ev = {"nomi_omessi": 0, "numeri_omessi": 0, "termini_omessi": 0,
+          "label_tagliata_char": 0, "summary_tagliata_char": 0,
+          "max_len": int(max_len),
+          "sorgente_max_len": "default_dichiarato" if max_len == ETICHETTA_SUMMARY_MAX else "chiamante"}
     s = (text or "").strip()
     if not s:
+        ultima_etichetta.clear()
+        ultima_etichetta.update(ev)
         return {"label": "(vuoto)", "summary": ""}
     label = ""
     is_code = False
@@ -289,7 +608,9 @@ def etichetta(text: str, name: str = "", max_len: int = 160) -> Dict[str, str]:
             names = [n.name for n in body
                      if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
             if names:
-                label = "def/class: " + ", ".join(names[:8])
+                shown = names[:ETICHETTA_NOMI_CODICE]
+                ev["nomi_omessi"] = len(names) - len(shown)
+                label = "def/class: " + ", ".join(shown)
                 is_code = True
         except SyntaxError:
             pass
@@ -297,20 +618,29 @@ def etichetta(text: str, name: str = "", max_len: int = 160) -> Dict[str, str]:
         for ln in s.split("\n"):
             t = ln.strip().lstrip("#").strip()
             if t:
-                label = t[:80]
+                label = t
                 break
-    nums = list(dict.fromkeys(re.findall(r"\b\d[\d.,/\-]{1,20}\b", s)))[:8]
+    all_nums = list(dict.fromkeys(re.findall(r"\b\d[\d.,/\-]{1,20}\b", s)))
+    nums = all_nums[:ETICHETTA_NUMERI]
+    ev["numeri_omessi"] = len(all_nums) - len(nums)
     freq: Dict[str, int] = {}
-    for w in re.findall(r"[A-Za-z\u00c0-\u00ff]{5,}", s.lower()):
+    for w in _PAROLA_ETICHETTA.findall(s.lower()):
         if w not in _STOP_ETICHETTA:
             freq[w] = freq.get(w, 0) + 1
-    top = sorted(freq.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
+    top = sorted(freq.items(), key=lambda kv: (-kv[1], kv[0]))[:ETICHETTA_TERMINI]
+    ev["termini_omessi"] = len(freq) - (0 if is_code else len(top))
     parts = []
     if nums:
         parts.append("numeri: " + ", ".join(nums))
     if top and not is_code:
         parts.append("termini: " + ", ".join(w for w, _ in top))
-    return {"label": label[:80], "summary": "; ".join(parts)[:max_len]}
+    full_summary = "; ".join(parts)
+    summary = full_summary[:max_len]
+    ev["summary_tagliata_char"] = len(full_summary) - len(summary)
+    ev["label_tagliata_char"] = max(0, len(label) - ETICHETTA_LABEL_MAX)
+    ultima_etichetta.clear()
+    ultima_etichetta.update(ev)
+    return {"label": label[:ETICHETTA_LABEL_MAX], "summary": summary}
 
 _LEGGI = {"type": "function", "function": {
     "name": "leggi_nodo",
@@ -358,7 +688,18 @@ def _client_prompt_tokens(client: Any, msgs: List[Dict[str, Any]], tools_tokens:
 
 def _evict(msgs: List[Dict[str, Any]], budget: int, cpt: float, per_msg: float = 8.0, question: str = "", cost=None) -> int:
     """Replace OLDER branch contents with a declared stub. Reversible: the text is
-    on disk. The NEWEST branch is never removed -- the model just asked for it."""
+    on disk. The NEWEST branch is never removed -- the model just asked for it.
+
+    EVICT_PREVIEW_MAX / EVICT_PAROLA_MIN / EVICT_STOPWORDS (punto 07s) sono
+    politica dichiarata, non misura. Evidenza additiva in ``ultimo_evict``
+    (attributo modulo): stub creati e preview tagliate contate; naviga la
+    accumula anche in meta["evict_evidenza"]. Decisioni invariate.
+    """
+    ev = {"stub_creati": 0, "stub_rami": 0, "stub_generici": 0,
+          "ragionamenti_archiviati": 0, "preview_tagliate": 0, "preview_tagliate_char": 0,
+          "preview_max_char": EVICT_PREVIEW_MAX, "parola_min": EVICT_PAROLA_MIN}
+    ultimo_evict.clear()
+    ultimo_evict.update(ev)
     last_ai = max((i for i, m in enumerate(msgs) if m.get("role") == "assistant"), default=-1)
     fresh = {i for i, m in enumerate(msgs) if m.get("role") == "tool" and i > last_ai}
     removed = 0
@@ -375,20 +716,14 @@ def _evict(msgs: List[Dict[str, Any]], budget: int, cpt: float, per_msg: float =
             old = str(msgs[target].get("content") or "")
             msgs[target]["_original_content"] = old
             if question:
-                # Filtro parole ad alta frequenza per evitare falsi positivi che gonfiano lo stub
-                _STOP_STUB = {"nel", "nella", "nelle", "nei", "negli", "con", "sono", "qui",
-                         "che", "per", "non", "una", "uno", "della", "delle", "del", "dei",
-                         "gli", "questo", "questa", "quello", "quella", "fare", "avere",
-                         "essere", "tipo", "cosa", "come", "dove", "quando", "anche", "solo",
-                         "tutto", "molto", "piu", "ora", "mai", "the", "and", "for", "with",
-                         "from", "this", "that", "what", "which", "has", "have", "been",
-                         "will", "would", "python", "file", "testo", "codice", "funzione"}
-                words = {w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ0-9_]{3,}", question) if w.lower() not in _STOP_STUB}
+                # Filtro parole ad alta frequenza (EVICT_STOPWORDS, politica di
+                # lingua dichiarata) per evitare falsi positivi che gonfiano lo stub
+                words = {w.lower() for w in _EVICT_PAROLA.findall(question) if w.lower() not in EVICT_STOPWORDS}
                 # Complete units only: sentence ends or line breaks, never inside
                 # a sentence or a code line, where a cut splits one fact in two.
                 units = [u.strip() for u in re.split(r"(?<=[.!?])\s+|\n", old) if u.strip()]
                 # Whole-word matching: intersect word sets, not substrings
-                unit_words = [set(re.findall(r"[A-Za-zÀ-ÿ0-9_]{3,}", u.lower())) for u in units]
+                unit_words = [set(_EVICT_PAROLA.findall(u.lower())) for u in units]
                 hit = [bool(words & uw) for uw in unit_words]
                 skeleton = ("[branch %s evicted from context. Text stays on disk; "
                             "ask leggi_nodo for %s again]" % (nid, nid))
@@ -414,14 +749,20 @@ def _evict(msgs: List[Dict[str, Any]], budget: int, cpt: float, per_msg: float =
                 msgs[target]["content"] = ("[branch %s evicted from context.%s Text stays on disk; "
                                            "ask leggi_nodo for %s again]" % (nid, keep, nid))
             else:
-                preview = old[:120].replace("\n", " ").strip()
-                preview_info = f" Preview: {preview}{'...' if len(old) > 120 else ''}." if preview else ""
+                preview = old[:EVICT_PREVIEW_MAX].replace("\n", " ").strip()
+                preview_info = f" Preview: {preview}{'...' if len(old) > EVICT_PREVIEW_MAX else ''}." if preview else ""
+                if len(old) > EVICT_PREVIEW_MAX:
+                    ev["preview_tagliate"] += 1
+                    ev["preview_tagliate_char"] += len(old) - EVICT_PREVIEW_MAX
                 msgs[target]["content"] = ("[branch %s evicted from context.%s Text stays on disk; "
                                            "ask leggi_nodo for %s again]" % (nid, preview_info, nid))
+            ev["stub_rami"] += 1
         else:
             msgs[target]["content"] = "[esito precedente rimosso per fare spazio; usa cerca_nodo o leggi_nodo se ti serve]"
+            ev["stub_generici"] += 1
         msgs[target]["_stub"] = True
         removed += 1
+        ev["stub_creati"] += 1
     
     # Second pass: if still over budget, compress older assistant reasoning
     while (cost(msgs) if cost is not None else _msg_tokens(msgs, cpt, per_msg)) > budget:
@@ -442,7 +783,9 @@ def _evict(msgs: List[Dict[str, Any]], budget: int, cpt: float, per_msg: float =
         msgs[target_ai]["content"] = f"[previous reasoning archived; {original_len} chars processed]"
         msgs[target_ai]["_archived"] = True
         removed += 1
+        ev["ragionamenti_archiviati"] += 1
 
+    ultimo_evict.update(ev)
     return removed
 
 
@@ -475,13 +818,29 @@ _LEGGI_RAMO = {"type": "function", "function": {
         "limit": {"type": "integer", "description": "max characters to read (default: calculated from available budget)"}},
         "required": ["id"]}}}
 
-def _cerca(tree: "DocTree", session: str, query: str, limit: int = 8) -> Tuple[str, List[str]]:
+def _cerca(tree: "DocTree", session: str, query: str, limit=None) -> Tuple[str, List[str]]:
     """Matrioska-aware fuzzy search.
 
     Search ids, labels, summaries and verbatim leaf text. The model paraphrases:
     do not require an exact phrase. Prefer leaves over containers, because opening
     a container only burns a navigation step.
+
+    I punteggi/preview CERCA_* (punto 07s) sono politica dichiarata, non
+    misura; il default limit=CERCA_LIMIT_DEFAULT (8) e' dichiarato (naviga
+    passa NAVIGA_RICERCA_LIMIT). Evidenza additiva in ``ultimo_cerca``
+    (attributo modulo, come ultimo_fatti): query, limit usato e sorgente,
+    candidati totali/mostrati/omessi, punteggi grezzi dei mostrati.
+    Decisioni e ordinamento identici al default storico.
     """
+    _src_limit = "default_dichiarato" if limit is None else "parametro"
+    if limit is None:
+        limit = CERCA_LIMIT_DEFAULT
+    ev = {"query": query, "limit": int(limit), "limit_usato": max(1, int(limit)),
+          "sorgente_limit": _src_limit,
+          "candidati_totali": 0, "candidati_dopo_taglio_punteggio": 0,
+          "mostrati": 0, "omessi": 0, "punteggi_grezzi": [], "preview_tagliate": 0}
+    ultimo_cerca.clear()
+    ultimo_cerca.update(ev)
     q = (query or "").strip().lower()
     if not q:
         return "[empty query]", []
@@ -532,14 +891,14 @@ def _cerca(tree: "DocTree", session: str, query: str, limit: int = 8) -> Tuple[s
         matched: List[str] = []
 
         if q and q in low:
-            score += 30
+            score += CERCA_PUNTEGGIO_FRASE
         if nq and len(nq) >= 3 and nq in nh:
-            score += 20
+            score += CERCA_PUNTEGGIO_NORMALIZZATA
 
         for w in words:
             c = low.count(w)
             if c:
-                score += min(c, 5) * (2 if not is_container else 1)
+                score += min(c, CERCA_OCCORRENZE_MAX) * (CERCA_PESO_FOGLIA if not is_container else CERCA_PESO_CONTENITORE)
                 matched.append(w)
 
         if score <= 0:
@@ -547,7 +906,7 @@ def _cerca(tree: "DocTree", session: str, query: str, limit: int = 8) -> Tuple[s
 
         # Prefer actual text leaves over macro containers.
         if not is_container:
-            score += 5
+            score += CERCA_BONUS_FOGLIA
 
         preview = str(node.get("summary") or node.get("label") or "")
         pos = -1
@@ -557,19 +916,25 @@ def _cerca(tree: "DocTree", session: str, query: str, limit: int = 8) -> Tuple[s
             if pos >= 0:
                 break
         if pos >= 0:
-            a, b = max(0, pos - 160 // 3), min(len(text), pos + 160 - 160 // 3)
+            a, b = max(0, pos - CERCA_PREVIEW_PRIMA), min(len(text), pos + CERCA_PREVIEW_DOPO)
             preview = " ".join(text[a:b].split())
 
         candidates.append((score, 1 if is_container else 0, k, preview, is_container))
 
     candidates.sort(key=lambda x: (-x[0], x[1], x[2]))
+    ev["candidati_totali"] = len(candidates)
     # Cut at the largest consecutive score drop: the boundary comes from
     # this query score distribution, not from a fixed threshold.
     _s = [c[0] for c in candidates]
     _d = [a - b for a, b in zip(_s, _s[1:])]
     if _d and max(_d) > 0:
         candidates = candidates[:_d.index(max(_d)) + 1]
+    ev["candidati_dopo_taglio_punteggio"] = len(candidates)
     picked = candidates[:max(1, int(limit))]
+    ev["mostrati"] = len(picked)
+    ev["omessi"] = ev["candidati_totali"] - len(picked)
+    ev["punteggi_grezzi"] = [c[0] for c in picked]
+    ultimo_cerca.update(ev)
 
     if not picked:
         return "[no branch matches %r. Try another word.]" % query, []
@@ -578,8 +943,11 @@ def _cerca(tree: "DocTree", session: str, query: str, limit: int = 8) -> Tuple[s
     ids: List[str] = []
     for score, _cflag, k, preview, is_container in picked:
         tag = "CONTAINER" if is_container else "LEAF"
-        out.append("- %s [%s] score=%d | %s" % (k, tag, score, preview[:160]))
+        if len(preview) > CERCA_PREVIEW_MAX:
+            ev["preview_tagliate"] += 1
+        out.append("- %s [%s] score=%d | %s" % (k, tag, score, preview[:CERCA_PREVIEW_MAX]))
         ids.append(k)
+    ultimo_cerca.update(ev)
     return "\n".join(out), ids
 
 
@@ -628,39 +996,103 @@ def _parse_text_tool_calls(text: str, tools_available: list) -> list:
 def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
            budget_tokens: Optional[int] = None, chars_per_token: float = 3.2,
            max_hops: Optional[int] = None, max_repeats: int = 2, max_tokens: Optional[int] = None,
-           temperature: float = 0.2, require_read: bool = True, max_calls: Optional[int] = None) -> Dict[str, Any]:
+           temperature: float = TEMPERATURA_NAVIGA, require_read: bool = True, max_calls: Optional[int] = None) -> Dict[str, Any]:
     """The model navigates, Python informs and enforces the budget.
+
+    ``temperature`` default TEMPERATURA_NAVIGA (0.2): politica di qualita'
+    dichiarata (punto07p 4.1), non una misura.
 
     ``max_hops`` reads, then ONE final turn with no tools: the model answers with
     what it has, or says it does not know. An invented id is answered with the
     list of real ones, because a small model deduces ids instead of copying them.
     Eviction is declared and reversible: the text never leaves the disk.
+
+    Le soglie/tetti NAVIGA_* (punto 07r) sono politica dichiarata, non misura:
+    evict oltre NAVIGA_SOGLIA_EVICT del cognitivo fino a NAVIGA_EVICT_A; retry
+    overflow con caratteri e token separati (non equivalenti); tagli di
+    chiamate/nomi/candidati contati in meta. Omesso != assente: il testo
+    integrale resta su disco. max_calls e' tenuto grezzo: fuori dall'intervallo
+    storico 1..3 e' dichiarato sospetto in meta, mai clampato in silenzio.
     """
     budget = int(budget_tokens or client.working_budget(reserve=0))
-    cpt = max(1.0, min(float(chars_per_token), float(getattr(client, "_hw", lambda: {})().get("cpt") or chars_per_token)))
-    if max_tokens is None:
-        max_tokens = matrioska_profile(client)["answer_tokens"]
+    # 5.21: cpt misurato tenuto grezzo (mai tagliato dal parametro ne' da
+    # un pavimento 1.0); senza misura vale il valore del chiamante, e un
+    # valore non positivo e' dichiarato, non corretto in silenzio.
+    _cpt_mis = None
     try:
-        ovh = float(client._hw().get("msg_overhead") or 8.0)
+        _v = float(getattr(client, "_hw", lambda: {})().get("cpt") or 0)
+        _cpt_mis = _v if _v > 0 else None
     except Exception:
-        ovh = 8.0
+        _cpt_mis = None
+    _cpt_note = ""
+    if _cpt_mis is not None:
+        cpt = _cpt_mis
+    elif float(chars_per_token) > 0:
+        cpt = float(chars_per_token)
+    else:
+        cpt = 3.2
+        _cpt_note = ("cpt: misura assente e parametro %s non positivo, "
+                     "default dichiarato 3.2" % (chars_per_token,))
+    _prof = None
+    if max_tokens is None:
+        # 2 messaggi = minimo strutturale del percorso (system + domanda).
+        _prof = matrioska_profile(client, n_messages=2)
+        max_tokens = _prof["answer_tokens"]
+    # Punto07m: overhead dal profilo solo se misura valida (finita > 0, bool
+    # escluso); assente/invalida = fallback dichiarato (politica, non misura).
+    _ovh_src = "fallback_dichiarato"
+    try:
+        _ovh_raw = client._hw().get("msg_overhead")
+        if (isinstance(_ovh_raw, (int, float)) and not isinstance(_ovh_raw, bool)
+                and float("-inf") < _ovh_raw < float("inf") and _ovh_raw > 0):
+            ovh = float(_ovh_raw)
+            _ovh_src = "misurato"
+        else:
+            ovh = OVERHEAD_MESSAGGIO_FALLBACK
+    except Exception:
+        ovh = OVERHEAD_MESSAGGIO_FALLBACK
     try:
         cog = int(client._cog_stored() or 0) or None
     except Exception:
         cog = None
     meta: Dict[str, Any] = {"hops": 0, "nodes_read": [], "evicted": 0, "repeats": 0,
                             "branches_cut": [], "unknown_ids": [], "forced_answer": False,
-                            "answered_from_index": False, "stopped": "", "budget": budget}
-    # Effective max_tokens: from measured cognitive window, not a fixed ceiling.
-    # Per-turn cap = cog // 8 so a single step never eats the whole context.
+                            "answered_from_index": False, "stopped": "", "budget": budget,
+                            "chars_per_token": cpt,
+                            "chars_per_token_sorgente": "misura hw grezza" if _cpt_mis is not None else "parametro chiamante/default dichiarato",
+                            "politica_output": "cap turno = ref//8, finale = ref//4 (frazioni politica dichiarata, ref = finestra cognitiva o budget); nessun pavimento: residuo reale, <1 = non fattibile dichiarato"}
+    meta["overhead_per_messaggio"] = ovh
+    meta["overhead_sorgente"] = _ovh_src
+    meta["politica_naviga"] = {
+        "soglia_evict": NAVIGA_SOGLIA_EVICT, "evict_a": NAVIGA_EVICT_A,
+        "retry_risposta_max_char": NAVIGA_RETRY_RISPOSTA_MAX_CHAR,
+        "retry_max_tokens": NAVIGA_RETRY_MAX_TOKENS,
+        "cerca_nodo_max_turno": NAVIGA_CERCA_NODO_MAX_TURNO,
+        "ricerca_limit": NAVIGA_RICERCA_LIMIT, "cache_id": NAVIGA_CACHE_ID,
+        "nomi_suggeriti": NAVIGA_NOMI_SUGGERITI,
+        "candidati_ambigui": NAVIGA_CANDIDATI_AMBIGUI,
+        "max_calls_intervallo_storico": [1, 3],
+    }
+    if _cpt_note:
+        meta.setdefault("degradazioni", []).append(_cpt_note)
+    if budget <= 0:
+        meta["stopped"] = "non fattibile: working_budget reale %d <= 0, nessuno spazio per il prompt" % budget
+        return {"text": "", "meta": meta, "messages": []}
+    if _prof is not None and not _prof.get("fattibile", True):
+        meta["stopped"] = "non fattibile: " + _prof.get("motivo", "")
+        return {"text": "", "meta": meta, "messages": []}
+    # 5.22: output dal residuo reale (ref - prompt - overhead*2 messaggi
+    # strutturali), cap frazione politica dichiarata in meta. Niente
+    # pavimento 200: se il residuo e' < 1 il chiamante dichiara non
+    # fattibile e NON chiama il modello con un numero inventato.
     def _eff_max(prompt_tokens: int, is_final: bool) -> int:
         ref = cog if cog else budget
         margin = int(ovh * 2)
         residual = ref - int(prompt_tokens) - margin
-        cap = max(200, ref // 8) if not is_final else max(200, ref // 4)
+        cap = ref // 8 if not is_final else ref // 4
         if max_tokens is not None:
             cap = min(cap, int(max_tokens))
-        return max(200, min(residual, cap))
+        return min(residual, cap)
     roots = tree.index(session).get("nodes") or []
     focus = None
     if len(roots) == 1 and roots[0].get("children"):
@@ -670,23 +1102,53 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
     tools_now = [_LEGGI, _CERCA, _SFOGLIA] + ([_LEGGI_RAMO] if getattr(client, "spill", False) else [])
     vista = tree.vista(session, focus, budget_tokens=_budget_vista(budget, cpt, _tools_tokens(client, tools_now), max_tokens, rd, rf), chars_per_token=cpt)
     toks = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", question))
-    named = [k for k in tree.keys(session) if k.rsplit(".", 1)[-1] in toks][:3]
+    _nomi_tutti = [k for k in tree.keys(session) if k.rsplit(".", 1)[-1] in toks]
+    named = _nomi_tutti[:NAVIGA_NOMI_SUGGERITI]
+    meta["nomi_suggeriti_omessi"] = len(_nomi_tutti) - len(named)
     hint = ("\n\nNomi della domanda presenti nell'albero (id completi): " + ", ".join(named)) if named else ""
     msgs: List[Dict[str, Any]] = [
         {"role": "system", "content": _REGOLE + "\n\n" + vista["text"] + hint},
         {"role": "user", "content": question}]
     seen: Dict[str, int] = {}
     answer = ""
-    if max_hops is None: max_hops = max(matrioska_profile(client)["max_hops"], _tree_depth(roots) + max_repeats + 1)
+    _mc_chiamante = max_calls is not None
+    if max_hops is None or max_calls is None:
+        _pc = _prof if _prof is not None else matrioska_profile(client, n_messages=2)
+        _min_hops = _tree_depth(roots) + max_repeats + 1
+        if max_hops is None:
+            if _pc.get("max_hops") is None:
+                max_hops = _min_hops
+                meta.setdefault("degradazioni", []).append(
+                    "max_hops: profilo sconosciuto, uso la sola profondita' dell'albero (%d)" % _min_hops)
+            else:
+                max_hops = max(_pc["max_hops"], _min_hops)
+        if max_calls is None:
+            if _pc.get("max_calls") is None:
+                max_calls = 1
+                meta.setdefault("degradazioni", []).append("max_calls: profilo sconosciuto, default dichiarato 1")
+            else:
+                max_calls = _pc["max_calls"]
+    # 5.26: max_calls grezzo, nessun clamp silenzioso 1..3. Fuori intervallo
+    # storico: sospetto dichiarato in meta, decisione col valore grezzo.
+    max_calls = int(max_calls)
+    meta["max_calls"] = max_calls
+    meta["max_calls_sorgente"] = "parametro chiamante" if _mc_chiamante else "profilo"
+    if not 1 <= max_calls <= 3:
+        meta["max_calls_sospetto"] = True
+        meta.setdefault("degradazioni", []).append(
+            "max_calls=%d fuori intervallo storico 1..3 (sospetto): nessun clamp, "
+            "uso il valore grezzo dichiarato%s"
+            % (max_calls, "; negativo = 0 chiamate fisiche (semantica slice)" if max_calls < 0 else ""))
     hops = max(0, int(max_hops))
-    if max_calls is None: max_calls = matrioska_profile(client)["max_calls"]
     for turn in range(hops + 1):
         if meta.get("_notice"):
             msgs.append({"role": "user", "content": meta.pop("_notice")})
         final = turn >= hops
         tools_now = None if final else [_LEGGI, _CERCA, _SFOGLIA] + ([_LEGGI_RAMO] if getattr(client, "spill", False) else [])
         tt = _tools_tokens(client, tools_now)
-        meta["evicted"] += _evict(msgs, max(200, budget - max_tokens), cpt, ovh, question, cost=lambda ms: _client_prompt_tokens(client, ms, tt, cpt, ovh))
+        # 5.23: budget evict reale, nessun pavimento 200 inventato.
+        meta["evicted"] += _evict(msgs, budget - max_tokens, cpt, ovh, question, cost=lambda ms: _client_prompt_tokens(client, ms, tt, cpt, ovh))
+        meta.setdefault("evict_evidenza", []).append(dict(ultimo_evict))
         try:
             tt = _tools_tokens(client, tools_now)
             pt = _client_prompt_tokens(client, msgs, tt, cpt, ovh)
@@ -698,12 +1160,21 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
                 meta["forced_answer"] = True
                 try:
                         eff = _eff_max(pt, True)
-                        if cog and pt > int(cog * 0.9):
-                            meta["evicted"] += _evict(msgs, int(cog * 0.7), cpt, ovh, question,
+                        if eff < 1:
+                            raise ValueError("non fattibile: residuo output reale %d < 1 (prompt ~%d, budget %d)" % (eff, pt, budget))
+                        if cog and pt > int(cog * NAVIGA_SOGLIA_EVICT):
+                            meta.setdefault("evict_cognitivo", []).append({
+                                "prompt_tokens": pt, "cognitivo": cog,
+                                "soglia": NAVIGA_SOGLIA_EVICT, "evict_a": NAVIGA_EVICT_A,
+                                "soglia_token": int(cog * NAVIGA_SOGLIA_EVICT),
+                                "target_token": int(cog * NAVIGA_EVICT_A)})
+                            meta["evicted"] += _evict(msgs, int(cog * NAVIGA_EVICT_A), cpt, ovh, question,
                                                      cost=lambda ms: _client_prompt_tokens(client, ms, 0, cpt, ovh))
+                            meta.setdefault("evict_evidenza", []).append(dict(ultimo_evict))
                         else:
                             meta["evicted"] += _evict(msgs, budget, cpt, ovh, question,
                                                      cost=lambda ms: _client_prompt_tokens(client, ms, 0, cpt, ovh))
+                            meta.setdefault("evict_evidenza", []).append(dict(ultimo_evict))
                         r = client.chat_full(messages=msgs, tools=None, temperature=temperature,
                                             max_tokens=eff, continua=False)
                         if getattr(r, "finish_reason", "") == "length":
@@ -724,9 +1195,20 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
             else:
                 tc = "required" if (require_read and not meta["nodes_read"] and not final) else None
             eff = _eff_max(pt, final)
-            if cog and pt > int(cog * 0.9):
-                meta["evicted"] += _evict(msgs, int(cog * 0.7), cpt, ovh, question,
+            if eff < 1:
+                meta["stopped"] = ("non fattibile: residuo output reale %d < 1 "
+                                   "(prompt ~%d, budget %d, max_tokens %s): modello non chiamato"
+                                   % (eff, pt, budget, max_tokens))
+                break
+            if cog and pt > int(cog * NAVIGA_SOGLIA_EVICT):
+                meta.setdefault("evict_cognitivo", []).append({
+                    "prompt_tokens": pt, "cognitivo": cog,
+                    "soglia": NAVIGA_SOGLIA_EVICT, "evict_a": NAVIGA_EVICT_A,
+                    "soglia_token": int(cog * NAVIGA_SOGLIA_EVICT),
+                    "target_token": int(cog * NAVIGA_EVICT_A)})
+                meta["evicted"] += _evict(msgs, int(cog * NAVIGA_EVICT_A), cpt, ovh, question,
                                          cost=lambda ms: _client_prompt_tokens(client, ms, tt, cpt, ovh))
+                meta.setdefault("evict_evidenza", []).append(dict(ultimo_evict))
             r = client.chat_full(messages=msgs, tools=tools_now, tool_choice=tc,
                                 temperature=temperature, max_tokens=eff, continua=False)
             if getattr(r, "finish_reason", "") == "length":
@@ -740,10 +1222,19 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
                     if msgs[i].get("role") == "assistant":
                         msgs[i]["content"] = "[RISPOSTA PRECEDENTE TRONCATA PER OVERFLOW. RISCRIVILA IN MODO ESTREMAMENTE CONCISO]"
                         break
-                msgs.append({"role": "user", "content": "ERRORE CONTESTO: riscrivi la risposta in massimo 150 caratteri, rispondendo solo a: " + question})
+                msgs.append({"role": "user", "content": "ERRORE CONTESTO: riscrivi la risposta in massimo %d caratteri, rispondendo solo a: %s" % (NAVIGA_RETRY_RISPOSTA_MAX_CHAR, question)})
+                # Caratteri e token non equivalenti: la richiesta al modello e'
+                # in caratteri, max_tokens e' il tetto storico separato. La
+                # conversione qui sotto e' solo evidenza stimata, col cpt usato.
+                meta["retry_overflow"] = {
+                    "risposta_max_char": NAVIGA_RETRY_RISPOSTA_MAX_CHAR,
+                    "max_tokens": NAVIGA_RETRY_MAX_TOKENS,
+                    "token_stimati_da_char": int(NAVIGA_RETRY_RISPOSTA_MAX_CHAR / cpt),
+                    "cpt": cpt,
+                    "cpt_sorgente": meta["chars_per_token_sorgente"]}
                 try:
                     # Secondo giro: payload ridotto artificialmente, gabbia di stima non serve, max_tokens forzato a valore sicuro
-                    r = client.chat_full(messages=msgs, tools=None, temperature=temperature, max_tokens=150, continua=False)
+                    r = client.chat_full(messages=msgs, tools=None, temperature=temperature, max_tokens=NAVIGA_RETRY_MAX_TOKENS, continua=False)
                     answer = r.text
                     meta["stopped"] = "retried_short"
                 except Exception as exc2:
@@ -765,11 +1256,16 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
                 answer = r.text
                 break
         meta["hops"] += 1
-        calls = [c for c in r.tool_calls if str(c.get("function", {}).get("name")) == "cerca_nodo"][:4] + [c for c in r.tool_calls if str(c.get("function", {}).get("name")) != "cerca_nodo"][:max(1, int(max_calls))]
+        calls = [c for c in r.tool_calls if str(c.get("function", {}).get("name")) == "cerca_nodo"][:NAVIGA_CERCA_NODO_MAX_TURNO] + [c for c in r.tool_calls if str(c.get("function", {}).get("name")) != "cerca_nodo"][:max(0, max_calls)]
         if len(r.tool_calls) > len(calls):
             meta["deferred"] = meta.get("deferred", 0) + len(r.tool_calls) - len(calls)
             meta["_notice"] = ("[%d calls asked, %d honoured; "
                                "ask the rest one per turn.]" % (len(r.tool_calls), len(calls)))
+        _n_cerca = sum(1 for c in calls if str(c.get("function", {}).get("name")) == "cerca_nodo")
+        meta.setdefault("chiamate_per_turno", []).append({
+            "turno": turn, "richieste": len(r.tool_calls), "eseguite": len(calls),
+            "cerca_nodo": _n_cerca, "altre": len(calls) - _n_cerca,
+            "rimandate": len(r.tool_calls) - len(calls)})
         msgs.append({"role": "assistant", "content": r.text or "", "tool_calls": calls})
         valid = tree.keys(session)
         reads_turn = 0
@@ -787,8 +1283,8 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
                     body = "[repeat: %s] ids: %s. Read a LEAF." % (q, cache[qn] or "none")
                     _h = []
                 else:
-                    body, _h = _cerca(tree, session, q, 4)
-                    cache[qn] = ", ".join(_h[:4])
+                    body, _h = _cerca(tree, session, q, NAVIGA_RICERCA_LIMIT)
+                    cache[qn] = ", ".join(_h[:NAVIGA_CACHE_ID])
                 meta.setdefault("searches", []).append(q)
                 consecutive_searches = meta.get('_consecutive_searches', 0) + 1
                 meta['_consecutive_searches'] = consecutive_searches
@@ -808,7 +1304,12 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
                 from .rami import ensure_store, read_branch_page
                 ensure_store(client)
                 try:
-                    cap = max(1, int(((cog or budget) - _client_prompt_tokens(client, msgs, _tools_tokens(client, tools_now), cpt, ovh) - max_tokens) * cpt))
+                    cap = int(((cog or budget) - _client_prompt_tokens(client, msgs, _tools_tokens(client, tools_now), cpt, ovh) - max_tokens) * cpt)
+                    if cap < 1:
+                        msgs.append({"role": "tool", "tool_call_id": call.get("id") or "",
+                                     "content": "[ramo %s NON letto: spazio reale %d caratteri < 1, budget esaurito]" % (branch_id, cap),
+                                     "_node": ""})
+                        continue
                     res = read_branch_page(client._store, branch_id, args, cap)
                     msgs.append({"role": "tool", "tool_call_id": call.get("id") or "", "content": res["content"], "_node": branch_id})
                 except Exception as exc:
@@ -837,9 +1338,10 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
                     nid = cand[0]
                 elif len(cand) > 1:
                     meta.setdefault("ambiguous", []).append(nid)
+                    meta["candidati_ambigui_omessi"] = meta.get("candidati_ambigui_omessi", 0) + max(0, len(cand) - NAVIGA_CANDIDATI_AMBIGUI)
                     msgs.append({"role": "tool", "tool_call_id": call.get("id") or "",
                                  "content": "[nome ambiguo: usa l'id completo, uno di questi: %s]"
-                                            % ", ".join(cand[:6]), "_node": nid})
+                                            % ", ".join(cand[:NAVIGA_CANDIDATI_AMBIGUI]), "_node": nid})
                     continue
             if nid not in valid:
                 meta["unknown_ids"].append(nid)
@@ -849,7 +1351,11 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
                 meta["repeats"] += 1
                 body = ("[hai gia' letto il ramo %s %d volte: non te lo rimando. Usa quello che "
                         "hai, o chiedi un altro ramo.]" % (nid, seen.get((nid, o), 0)))
-            elif reads_turn and _msg_tokens(msgs, cpt, ovh) + int(min(cap, int(valid.get(nid, {}).get("chars") or cap)) / cpt) + 8 > max(200, budget - max_tokens):
+            elif cap < 1:
+                meta["deferred"] = meta.get("deferred", 0) + 1
+                body = ("[branch %s NOT read: spazio reale %d caratteri < 1, budget esaurito. "
+                        "Ask for it again on the next turn.]" % (nid, cap))
+            elif reads_turn and _msg_tokens(msgs, cpt, ovh) + int(min(cap, int(valid.get(nid, {}).get("chars") or cap)) / cpt) + ovh > budget - max_tokens:
                 meta["deferred"] = meta.get("deferred", 0) + 1
                 body = ("[branch %s NOT read: this turn already carries %d branch(es). "
                         "Ask for it again on the next turn.]" % (nid, reads_turn))
@@ -885,6 +1391,7 @@ def naviga(client: Any, tree: "DocTree", session: str, question: str, *,
         meta["stopped"] = "no_answer"
     tt = _tools_tokens(client, tools_now)
     meta["evicted"] += _evict(msgs, budget, cpt, ovh, question, cost=lambda ms: _client_prompt_tokens(client, ms, tt, cpt, ovh))
+    meta.setdefault("evict_evidenza", []).append(dict(ultimo_evict))
     return {"text": answer, "meta": meta, "messages": msgs}
 
 _DEFNODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
@@ -937,15 +1444,20 @@ def _nodo(lines: List[str], lo: int, hi: int, body: List[Any], ident: str,
     own_lines = [lines[i - 1] for i in range(lo, hi + 1) if i not in covered_real]
     own = "\n".join(own_lines)
     doc = (ast.get_docstring(ast_node) or "") if ast_node is not None else ""
+    doc_first = doc.strip().split("\n")[0] if doc.strip() else ""
     parts = []
-    if doc.strip():
-        parts.append(doc.strip().split("\n")[0][:110])
+    if doc_first:
+        parts.append(doc_first[:CODICE_LABEL_MAX])
+        ultimo_albero_codice["docstring_tagliate_char"] += max(0, len(doc_first) - CODICE_LABEL_MAX)
     calls = _calls(ast_node) if ast_node is not None else []
     if calls:
         parts.append("chiama: " + ", ".join(calls))
-    node = DocNode(id=ident, label=label[:110], summary="; ".join(parts)[:200],
+    full_summary = "; ".join(parts)
+    node = DocNode(id=ident, label=label[:CODICE_LABEL_MAX], summary=full_summary[:CODICE_SUMMARY_MAX],
                    text=own, tokens=count(own), children=kids)
-    node._doc = doc.strip().split("\n")[0][:110] if doc.strip() else ""
+    ultimo_albero_codice["label_tagliate_char"] += max(0, len(label) - CODICE_LABEL_MAX)
+    ultimo_albero_codice["summary_tagliate_char"] += len(full_summary) - len(node.summary)
+    node._doc = doc_first[:CODICE_LABEL_MAX]
     node._span_real = list(range(lo, hi + 1))
     node._raw_calls = calls
     return node
@@ -956,8 +1468,24 @@ def albero_codice(path: Any, counter: Optional[Callable[[str], int]] = None) -> 
     of every file lands verbatim in exactly one node. Labels are real signatures,
     summaries carry the docstring's first line and the names the node calls, so the
     model follows dependencies instead of guessing. No model call, no invention.
+
+    I tetti CODICE_* (label/docstring, summary, chiamate mostrate) sono politica
+    dichiarata, non misura. Le omissioni sono contate in ``ultimo_albero_codice``
+    (chiamate_omesse oltre il tetto, chiamate_non_nodi scartate perche' non
+    raggiungibili, char tagliati da label/docstring/summary): omesso dichiarato
+    != assente, il codice integrale resta nei nodi su disco. Senza counter la
+    stima token e' len/_cpt("text")+1 (fonte unica client.py, politica
+    pessimistica dichiarata, non misura).
     """
-    count = counter or (lambda t: int(len(t) / 3.2) + 1 if t else 0)
+    cpt_stima = _cpt("text")
+    count = counter or (lambda t: int(len(t) / cpt_stima) + 1 if t else 0)
+    ultimo_albero_codice.clear()
+    ultimo_albero_codice.update({
+        "chiamate_omesse": 0, "chiamate_non_nodi": 0,
+        "label_tagliate_char": 0, "docstring_tagliate_char": 0, "summary_tagliate_char": 0,
+        "counter": "default_dichiarato" if counter is None else "chiamante",
+        "cpt_stima": cpt_stima,
+    })
     root = Path(path)
     files = sorted(root.rglob("*.py")) if root.is_dir() else [root]
     mods: List[DocNode] = []
@@ -985,31 +1513,42 @@ def albero_codice(path: Any, counter: Optional[Callable[[str], int]] = None) -> 
 def _filtra_chiama(roots: List[DocNode]) -> None:
     """Keep only calls that are real nodes: every name listed must be reachable."""
     nodes = list(_walk(roots))
-    known = {n.id.rsplit(".", 1)[-1] for n in nodes}
+    known = {n.id.rsplit(".", 1)[-1].split(":L")[0] for n in nodes}  # id figlio: nome:L<linea>
     for n in nodes:
         raw = getattr(n, "_raw_calls", None)
         if raw is None:
             continue
         useful = [c for c in raw if c in known]
+        ultimo_albero_codice["chiamate_non_nodi"] += len(raw) - len(useful)
         parts = []
         if getattr(n, "_doc", ""):
             parts.append(n._doc)
         if useful:
-            shown = useful[:8]
+            shown = useful[:CODICE_CHIAMATE_MOSTRATE]
+            ultimo_albero_codice["chiamate_omesse"] += len(useful) - len(shown)
             txt = "chiama: " + ", ".join(shown)
             if len(useful) > len(shown):
                 txt += " (+%d altri)" % (len(useful) - len(shown))
             parts.append(txt)
-        n.summary = "; ".join(parts)[:200]
+        full_summary = "; ".join(parts)
+        n.summary = full_summary[:CODICE_SUMMARY_MAX]
+        ultimo_albero_codice["summary_tagliate_char"] += len(full_summary) - len(n.summary)
 
+# Lunghezze dei pattern da costanti FATTI_* (punto 07t, voce 6.3): regole
+# linguistiche/formato, politica dichiarata non misura, valori storici
+# invariati. Le unita' di misura e le etichette (label) sono liste linguistiche
+# dichiarate, non tetti numerici.
 _FATTO = (
-    ("codice", re.compile(r"\b[A-Za-z0-9]{2,}(?:[-_][A-Za-z0-9]{1,8})+\b")),
-    ("sigla", re.compile(r"\b[A-Z]{3,}\d{1,6}\b")),
-    ("numero", re.compile(r"\b\d{4,}\b")),
-    ("nome", re.compile(r"\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})*\b")),
+    ("codice", re.compile(r"\b[A-Za-z0-9]{%d,}(?:[-_][A-Za-z0-9]{%d,%d})+\b"
+                          % (FATTI_CODICE_SEG_INIZIALE_MIN, FATTI_CODICE_SEG_MIN, FATTI_CODICE_SEG_MAX))),
+    ("sigla", re.compile(r"\b[A-Z]{%d,}\d{%d,%d}\b"
+                         % (FATTI_SIGLA_LETTERE_MIN, FATTI_SIGLA_CIFRE_MIN, FATTI_SIGLA_CIFRE_MAX))),
+    ("numero", re.compile(r"\b\d{%d,}\b" % FATTI_NUMERO_CIFRE_MIN)),
+    ("nome", re.compile(r"\b[A-Z][a-z]{%d,}(?:\s+[A-Z][a-z]{%d,})*\b"
+                        % (FATTI_NOME_PAROLA_MIN - 1, FATTI_NOME_PAROLA_MIN - 1))),
     ("misura", re.compile(r"\b\d+(?:[.,]\d+)?\s?(?:terawatt|gigawatt|megawatt|kilowatt|watt|TB|GB|MB|GHz|MHz|volt|ampere)\b", re.I)),
-    ("chiave", re.compile(r"\b[A-Za-z0-9_\-]{16,}\b")),
-    ("virgolette", re.compile(r'"([^"\n]{3,60})"')),
+    ("chiave", re.compile(r"\b[A-Za-z0-9_\-]{%d,}\b" % FATTI_CHIAVE_MIN)),
+    ("virgolette", re.compile(r'"([^"\n]{%d,%d})"' % (FATTI_VIRGOLETTE_MIN, FATTI_VIRGOLETTE_MAX))),
     ("label", re.compile(r"\b(?:password|pwd|segreto|secret|chiave|token|pin)\s*(?:[:=]{1,2}|(?:e|è|is)\b)\s*[\x22\x27]?([A-Za-z0-9_\-]+)", re.I)),
 )
 
@@ -1033,11 +1572,12 @@ def _is_valid_code(token: str, text: str, start: int, end: int) -> bool:
     prefix = parts[0]
     
     # 0. Prefisso di sole lettere: bypassa sieve se ha molte cifre o non è tecnico
-    if prefix.isalpha() and len(prefix) >= 2:
+    # Soglie FATTI_SIEVE_* (punto 07t): politica dichiarata, non misura.
+    if prefix.isalpha() and len(prefix) >= FATTI_SIEVE_PREFISSO_MIN:
         digits = sum(c.isdigit() for c in token)
-        if digits >= 3:
+        if digits >= FATTI_SIEVE_CIFRE_FORTE:
             return True
-        if digits >= 1 and not _SIEVE_TECH.match(token):
+        if digits >= FATTI_SIEVE_CIFRE_MIN and not _SIEVE_TECH.match(token):
             return True
     
     # 1. Scarta date, versioni e prefissi tecnici noti
@@ -1053,25 +1593,39 @@ def _is_valid_code(token: str, text: str, start: int, end: int) -> bool:
         return True
         
     # 4. Per prefissi minuscoli/misti, richiedi contesto O alta densità numerica
-    window = text[max(0, start - 40) : min(len(text), end + 40)]
-    if _SIEVE_CONTEXT.search(window) and sum(c.isdigit() for c in token) >= 1:
+    window = text[max(0, start - FATTI_SIEVE_CONTESTO) : min(len(text), end + FATTI_SIEVE_CONTESTO)]
+    if _SIEVE_CONTEXT.search(window) and sum(c.isdigit() for c in token) >= FATTI_SIEVE_CIFRE_MIN:
         return True
-        
-    # 5. Fallback: richiedi almeno 3 cifre totali per filtrare "Python-3", "x86-64"
-    if sum(c.isdigit() for c in token) >= 3:
+
+    # 5. Fallback: richiedi almeno FATTI_SIEVE_CIFRE_FORTE cifre totali per
+    # filtrare "Python-3", "x86-64" (politica dichiarata, valore storico 3).
+    if sum(c.isdigit() for c in token) >= FATTI_SIEVE_CIFRE_FORTE:
         return True
         
     return False
 
-def trova_fatti(testo: str, max_per_tipo: Optional[int] = None, contesto: int = 90) -> List[Dict[str, Any]]:
+def trova_fatti(testo: str, max_per_tipo: Optional[int] = None, contesto: Optional[int] = None) -> List[Dict[str, Any]]:
     """Exhaustive deterministic scan for candidate FACTS, with their context.
 
     Python reads EVERY character (cheap, lossless) and hands the model a small
     candidate set to judge: nothing is compressed, nothing is dropped in silence.
     Each hit carries its position and the words around it, so a fact can be
     matched to a question -- and verified -- without reading the document.
+
+    I tetti FATTI_* sono politica dichiarata, non misura (punto 07t, voci
+    6.1-6.3). ``contesto``: caratteri PRIMA del fatto; None = default dichiarato
+    FATTI_CONTESTO_PRIMA (90); un valore esplicito, anche uguale al default, e'
+    del chiamante. Dopo il fatto: FATTI_CONTESTO_DOPO (40). Frequenza massima:
+    alfanumerici FATTI_FREQ_MAX_ALFANUM (999999); altri
+    max(FATTI_FREQ_MIN, len(testo)//FATTI_FREQ_DIVISORE). Evidenza additiva in
+    ``ultimo_trova_fatti`` (contesto usato+sorgente, fatti trovati/scartati per
+    frequenza, formula e ingressi): scartato != assente, il testo integrale
+    resta su disco.
     """
     testo = testo or ""
+    prima = FATTI_CONTESTO_PRIMA if contesto is None else int(contesto)
+    max_freq_altri = max(FATTI_FREQ_MIN, len(testo) // FATTI_FREQ_DIVISORE)
+    scartati_frequenza = 0
 
     out: List[Dict[str, Any]] = []
     seen: set = set()
@@ -1096,48 +1650,76 @@ def trova_fatti(testo: str, max_per_tipo: Optional[int] = None, contesto: int = 
             has_digit = any(c.isdigit() for c in v)
             has_alpha = any(c.isalpha() for c in v)
             if has_digit and has_alpha:
-                max_freq = 999999
+                max_freq = FATTI_FREQ_MAX_ALFANUM
             else:
-                max_freq = max(10, len(testo) // 1000)
+                max_freq = max_freq_altri
             if freq > max_freq:
+                scartati_frequenza += 1
                 continue
             seen.add((tipo, v))
-            a, b = max(0, m.start() - contesto), min(len(testo), m.end() + 40)
+            a, b = max(0, m.start() - prima), min(len(testo), m.end() + FATTI_CONTESTO_DOPO)
             out.append({"tipo": tipo, "valore": v, "pos": m.start(), "count": freq,
                         "percentuale": round(100.0 * m.start() / max(1, len(testo)), 1),
                         "contesto": " ".join(testo[a:b].split())})
             n += 1
             if max_per_tipo is not None and n >= max_per_tipo: break
     out.sort(key=lambda d: d["pos"])
+    # Evidenza additiva (punto 07t): contesto usato+sorgente, scarti per
+    # frequenza contati, formula e ingressi della frequenza massima dichiarati.
+    ultimo_trova_fatti.clear()
+    ultimo_trova_fatti.update({
+        "contesto_prima": prima, "contesto_dopo": FATTI_CONTESTO_DOPO,
+        "sorgente_contesto": "default_dichiarato" if contesto is None else "chiamante",
+        "fatti_trovati": len(out), "fatti_scartati_frequenza": scartati_frequenza,
+        "len_testo": len(testo),
+        "frequenza_max_alfanumerici": FATTI_FREQ_MAX_ALFANUM,
+        "frequenza_max_altri": max_freq_altri,
+        "formula_frequenza_max_altri": "max(%d, len(testo)//%d)" % (FATTI_FREQ_MIN, FATTI_FREQ_DIVISORE),
+    })
     return out
 
 
 def _fatti_in_range(tutti_i_fatti, start, end, signal_rank, tetto_fatti):
-    """Blocco 'CHIAVE -> ...' con i fatti (ordinati per rarita') in [start, end)."""
+    """Blocco 'CHIAVE -> ...' con i fatti (ordinati per rarita') in [start, end).
+
+    Tagli di politica dichiarata (punto 07q): singolo fatto oltre FATTO_MAX_CHAR
+    accorciato, fatti oltre il tetto scartati. Conteggi in ``ultimo_fatti``
+    (fatti_tagliati, fatti_scartati): omesso dichiarato != assente, i fatti
+    restano nel testo del ramo su disco.
+    """
     fatti = [
         "%s:%s" % (f["tipo"], f["valore"])
         for f in tutti_i_fatti
         if start <= f["pos"] < end
     ]
+    ev = {"fatti_tagliati": 0, "fatti_scartati": 0, "parent_tagliati_char": 0,
+          "tetto_fatti": tetto_fatti, "sorgente_tetto": "chiamante"}
     if not fatti:
+        ultimo_fatti.clear()
+        ultimo_fatti.update(ev)
         return ""
     fatti.sort(key=lambda v: signal_rank.get(v.split(":", 1)[0], 99))
     visibili, usati = [], 0
     for f in fatti:
-        f = f if len(f) <= 80 else f[:77] + "..."
+        if len(f) > FATTO_MAX_CHAR:
+            ev["fatti_tagliati"] += 1
+            f = f[:FATTO_MAX_CHAR - 3] + "..."
         if visibili and usati + len(f) + 2 > tetto_fatti:
             break
         visibili.append(f)
         usati += len(f) + 2
     blocco = "CHIAVE -> " + ", ".join(visibili)
     resto = len(fatti) - len(visibili)
+    ev["fatti_scartati"] = resto
     if resto:
         blocco += " (+%d altri nel ramo)" % resto
+    ultimo_fatti.clear()
+    ultimo_fatti.update(ev)
     return blocco
 
 
-def prepara_albero_ricco(documento: str, sessione: str, tree: Optional["DocTree"] = None, 
-                          max_chars: int = 1500, max_per_tipo: Optional[int] = None, tetto_fatti: Optional[int] = None, mode="auto", max_children=None, client=None) -> Tuple["DocTree", str]:
+def prepara_albero_ricco(documento: str, sessione: str, tree: Optional["DocTree"] = None,
+                          max_chars: Optional[int] = None, max_per_tipo: Optional[int] = None, tetto_fatti: Optional[int] = None, mode="auto", max_children=None, client=None, max_tokens: Optional[int] = None) -> Tuple["DocTree", str]:
     """Costruisce un albero con summary arricchiti dai fatti deterministici.
     
     Chunka il documento, estrae tutti i fatti con trova_fatti(), e per ogni chunk
@@ -1148,18 +1730,32 @@ def prepara_albero_ricco(documento: str, sessione: str, tree: Optional["DocTree"
         documento: testo completo da indicizzare
         sessione: nome della sessione per DocTree
         tree: DocTree esistente (se None, usa ~/.cache/bocconcini/workspace)
-        max_chars: dimensione massima dei chunk
+        max_chars: dimensione massima dei chunk. None (default) lo prende dal
+            profilo (leaf_max_chars); senza client/profilo che lo fornisca,
+            TreeError dichiarato: passare max_chars o un client calibrato.
+        max_tokens: tetto token per chunk nello split. None (default) lo prende
+            dal profilo (leaf_max_tokens); se manca anche li', TreeError
+            dichiarato: passare max_tokens o un client calibrato.
         max_per_tipo: per-type extraction cap. None (default) extracts every
             fact; a number truncates each type globally, dropping facts that
             appear late in the document.
         tetto_fatti: max characters of the fact block in each summary. None
             (default) derives it from matrioska_profile(client): the fact part
             of one index row is 4 * max_facts_per_summary tokens, converted with
-            the calibrated chars_per_token. An explicit value is honoured.
+            the calibrated chars_per_token. An explicit value is honoured: the
+            fact block is then limited ONLY by those characters (no max_facts
+            count, no derived cpt). Without profile fields and without an
+            explicit value, TreeError declared, never a silent 3.2/6 fallback.
             Facts are ordered by GLOBAL RARITY of their type: a type with 4 hits in
             the document is signal, one with 100 hits is noise, so rare types are
             rendered first. What does not fit is counted and declared, never dropped
             in silence; the verbatim text of every branch stays on disk.
+            I tagli sono politica dichiarata (FATTI_TOKEN_PER_FATTO,
+            FATTO_MAX_CHAR, FATTI_PARENT_FATTORE), non misura, e sono contati
+            in ``ultimo_fatti`` (fatti_tagliati, fatti_scartati,
+            parent_tagliati_char, tetto e sorgente): omesso dichiarato !=
+            assente. L'overflow del summary foglia diventa foglia extra,
+            non scarto.
     
     Returns:
         (tree, sessione) - il tree con l'albero salvato
@@ -1167,26 +1763,81 @@ def prepara_albero_ricco(documento: str, sessione: str, tree: Optional["DocTree"
     Example:
         >>> import bocconcini as b
         >>> import bocconcini.memory as t
-        >>> tree, session = t.prepara_albero_ricco(documento_enorme, "test")
+        >>> tree, session = t.prepara_albero_ricco(documento_enorme, "test", client=client)
         >>> risultato = t.naviga(client, tree, session, domanda, budget_tokens=1500)
+        Senza client servono i tetti espliciti del chiamante (politica
+        dichiarata): max_chars, max_tokens, max_children e tetto_fatti;
+        se ne manca uno, TreeError che elenca tutti i mancanti.
     """
     if tree is None:
         tree = DocTree()
     
     # Cap derived from the measured profile, never a fixed ceiling.
-    # matrioska_profile prices one index row as 28 + 4 * max_facts tokens,
-    # so the fact part of a row is 4 * max_facts tokens, in calibrated chars.
+    # Nessun fallback numerico silenzioso (niente 1500/10000/8/6/3.2/300):
+    # ogni valore viene dal chiamante (politica dichiarata) o dal profilo;
+    # se manca, TreeError che elenca i campi e cosa passare.
     prof = matrioska_profile(client)
-    cpt = max(1.0, float(prof.get('chars_per_token') or 3.2))
+    if client is not None and not prof.get("fattibile", True):
+        raise TreeError("albero non fattibile: %s" % (prof.get("motivo") or "profilo sconosciuto"))
+    if max_chars is None:
+        max_chars = prof.get("leaf_max_chars")
+    if max_tokens is None:
+        max_tokens = prof.get("leaf_max_tokens")
+    if max_children is None:
+        max_children = prof.get("max_children")
+    mancanti = [nome for nome, val in (("max_chars", max_chars), ("max_tokens", max_tokens))
+                if val is None]
+    # max_children serve solo per il raggruppamento matriosca: in mode piatto
+    # non e' richiesto (un valore che non serve non va preteso).
+    if mode in ("matriosca", "auto") and max_children is None:
+        mancanti.append("max_children")
+    # cpt utilizzabile solo se il profilo lo dichiara misurato/parametro
+    # (stato "ok"): il default 3.2 del profilo non e' una misura e non puo'
+    # alimentare un tetto derivato.
+    _cpt = prof.get("chars_per_token")
+    _cpt_stato = ((prof.get("derivato") or {}).get("chars_per_token") or {}).get("stato")
+    cpt = float(_cpt) if isinstance(_cpt, (int, float)) and _cpt > 0 and _cpt_stato == "ok" else None
+    max_facts = prof.get("max_facts_per_summary")
     if tetto_fatti is None:
-        tetto = int(4 * int(prof['max_facts_per_summary']) * cpt)
+        if max_facts is None:
+            mancanti.append("max_facts_per_summary (profilo)")
+        if cpt is None:
+            mancanti.append("chars_per_token misurato (profilo)")
+    if mancanti:
+        raise TreeError("albero non fattibile: valori mancanti: %s. Passare max_chars, "
+                        "max_tokens, max_children espliciti e tetto_fatti esplicito "
+                        "(o max_facts_per_summary/cpt dal profilo), oppure un client calibrato."
+                        % ", ".join(mancanti))
+    if tetto_fatti is None:
+        # matrioska_profile prices one index row as 28 + FATTI_TOKEN_PER_FATTO *
+        # max_facts tokens, so the fact part of a row is FATTI_TOKEN_PER_FATTO *
+        # max_facts tokens, in calibrated chars.
+        # max_facts 0 = indice non ospita fatti: nessun blocco, niente tetto
+        # inventato di 1 char. I fatti restano nel testo del ramo su disco.
+        tetto = max(1, int(FATTI_TOKEN_PER_FATTO * int(max_facts) * cpt)) if int(max_facts) > 0 else 0
     else:
-        tetto = int(tetto_fatti)
-    tetto = max(1, tetto)
+        # tetto_fatti esplicito (dichiarato): il blocco fatti e' limitato SOLO
+        # dai caratteri del tetto, nessun conteggio max_facts, nessun cpt derivato.
+        tetto = max(1, int(tetto_fatti))
+    # Evidenza additiva (punto 07q): tagli/scarti dei blocchi fatti dichiarati.
+    # I fatti in overflow nel summary foglia NON sono scartati: diventano
+    # foglie extra (recuperabili), quindi non contati in fatti_scartati.
+    ultimo_fatti.clear()
+    ultimo_fatti.update({
+        "fatti_tagliati": 0, "fatti_scartati": 0, "parent_tagliati_char": 0,
+        "tetto_fatti": tetto,
+        "sorgente_tetto": "chiamante" if tetto_fatti is not None else
+                          "profilo: FATTI_TOKEN_PER_FATTO * max_facts_per_summary * cpt misurato",
+    })
 
     # 1. Chunking del documento
-    chunks = split_text(documento, name="documento.txt", kind="text", 
-                       max_chars=max_chars, max_tokens=10000, min_chars=300, overlap=0)
+    # min_chars: derivato dichiarato dal tetto del chunk (1/8, stessa politica
+    # dei percorsi in client.py); pavimento 1 = minimo strutturale di iter_chunks,
+    # non un tetto inventato. overlap=0: scelta strutturale dichiarata, le
+    # foglie coprono il documento senza duplicare testo.
+    chunks = split_text(documento, name="documento.txt", kind="text",
+                       max_chars=int(max_chars), max_tokens=int(max_tokens),
+                       min_chars=max(1, int(max_chars) // 8), overlap=0)
     
     # 2. Estrazione deterministica di tutti i fatti
     tutti_i_fatti = trova_fatti(documento, max_per_tipo=max_per_tipo)
@@ -1215,12 +1866,14 @@ def prepara_albero_ricco(documento: str, sessione: str, tree: Optional["DocTree"
         fatti_nel_chunk.sort(key=lambda v: signal_rank.get(v.split(":", 1)[0], 99))
         summary_base = meta_etichetta["summary"]
         extra_leaves = []
-        if fatti_nel_chunk:
+        if fatti_nel_chunk and tetto > 0:
             # Split into blocks that each fit the derived cap: nothing is dropped,
             # every overflow block becomes its own leaf after this section.
             blocks, cur, used = [], [], 0
             for f in fatti_nel_chunk:
-                f = f if len(f) <= 80 else f[:77] + "..."
+                if len(f) > FATTO_MAX_CHAR:
+                    ultimo_fatti["fatti_tagliati"] += 1
+                    f = f[:FATTO_MAX_CHAR - 3] + "..."
                 if cur and used + len(f) + 2 > tetto:
                     blocks.append(cur)
                     cur, used = [f], len(f) + 2
@@ -1241,7 +1894,9 @@ def prepara_albero_ricco(documento: str, sessione: str, tree: Optional["DocTree"
                     label="Facts %d of section %d (pos %d-%d)" % (n, i, ch.start, ch.end),
                     summary=body,
                     text=body,
-                    tokens=max(1, int(len(body) / cpt)),
+                    # cpt misurato disponibile: stessa stima di prima. Altrimenti
+                    # estimate_tokens (stima pessimistica dichiarata in client.py).
+                    tokens=max(1, int(len(body) / cpt)) if cpt is not None else estimate_tokens(body),
                 ))
 
         roots.append(DocNode(
@@ -1255,10 +1910,14 @@ def prepara_albero_ricco(documento: str, sessione: str, tree: Optional["DocTree"
 
     # 4. Salvataggio dell'albero
     # --- Matriosca: raggruppa le foglie in macro-blocchi padre->figli ---
-    if max_children is None:
-        max_children = int(prof.get("max_children", 8))
-    max_children = max(2, int(max_children))
+    # max_children gia' risolto sopra: chiamante o profilo, niente fallback 8.
     if mode in ("matriosca", "auto"):
+        max_children = int(max_children)
+        if max_children < 2:
+            raise TreeError("albero non fattibile: max_children=%s (index_budget=%s, row_cost=%s): "
+                            "un contenitore deve ospitare >=2 figli per ridurre i livelli. %s"
+                            % (max_children, prof.get("index_budget"), prof.get("row_cost"),
+                               prof.get("motivo") or "l'indice non ospita abbastanza figli"))
         level = 0
         while len(roots) > max_children:
             level += 1
@@ -1278,13 +1937,14 @@ def prepara_albero_ricco(documento: str, sessione: str, tree: Optional["DocTree"
                                 seen.append(v)
                 seen.sort(key=lambda v: signal_rank.get(v.split(":", 1)[0], 99))
                 block = ""
-                if seen:
+                if seen and tetto > 0:
                     shown, used = [], 0
                     for v in seen:
                         if shown and used + len(v) + 2 > tetto:
                             break
                         shown.append(v)
                         used += len(v) + 2
+                    ultimo_fatti["fatti_scartati"] += len(seen) - len(shown)
                     block = "CHIAVE -> " + ", ".join(shown)
                     if len(seen) > len(shown):
                         block += " (+%d altri nel ramo)" % (len(seen) - len(shown))
@@ -1292,8 +1952,10 @@ def prepara_albero_ricco(documento: str, sessione: str, tree: Optional["DocTree"
                     parts = [c.summary for c in gruppo if c.summary]
                     if parts:
                         block = " | ".join(parts)
-                        if len(block) > tetto * 2:
-                            block = block[:tetto * 2 - 3] + "..."
+                        if tetto > 0 and len(block) > tetto * FATTI_PARENT_FATTORE:
+                            keep = tetto * FATTI_PARENT_FATTORE - 3
+                            ultimo_fatti["parent_tagliati_char"] += len(block) - keep
+                            block = block[:keep] + "..."
                 ordinals = [int(c.id[4:7]) for c in gruppo
                             if c.id.startswith("sec_") and c.id[4:7].isdigit()]
                 if ordinals:
@@ -1318,7 +1980,8 @@ def prepara_albero_ricco(documento: str, sessione: str, tree: Optional["DocTree"
     return tree, sessione
 
 
-def calibra_navigazione(client, max_profondita=10, budget_tokens=1500,
+def calibra_navigazione(client, max_profondita=None,
+                         budget_tokens=None,
                          session_prefix="calib_naviga") -> int:
     """Misura quanti livelli di profondita' il modello riesce a navigare prima di perdere il filo.
 
@@ -1326,8 +1989,68 @@ def calibra_navigazione(client, max_profondita=10, budget_tokens=1500,
     nell'ultimo nodo. Per ogni profondita', naviga() deve trovarlo. Quando smette di
     trovarlo, quella e' la profondita' limite.
 
-    Returns: la profondita' massima navigata con successo (0 = nessuna).
+    Returns: la profondita' massima navigata con successo (0 = nessuna). Il
+    ritorno resta int (consumatori invariati); l'evidenza additiva (punto 07s)
+    e' nell'attributo modulo ``ultimo_calibra_navigazione``: tetto_strumento
+    (max_profondita/budget usati e sorgente parametro/default), profondita_misurata
+    grezza, tetto_raggiunto True/False esplicito, max_hops derivato con formula.
+    I default CALIBRA_NAV_* sono politica dichiarata, non misura: se il modello
+    supera il tetto, la misura si ferma al tetto strumento e tetto_raggiunto=True
+    lo dichiara (misura fermata dal tetto != capacita' vera del modello).
+
+    Curva di misura (punto 07v, additiva): ``curva`` ha una riga per profondita'
+    testata con dati GREZZI: profondita, figli_per_nodo (sempre 1: questa sonda
+    e' un albero lineare con ago in fondo, misura la profondita' a 1 figlio,
+    NON la larghezza ne' la capacita' generale del modello), esito True/False,
+    durata_s misurata con time.monotonic intorno a naviga (mai stimata; None
+    solo se l'errore avviene prima della chiamata, dichiarato), max_hops e
+    budget_tokens passati, hops_usati/nodi_letti/stopped dal meta di naviga
+    (assenti = None, mai inventati). ``accuratezza`` = trovati/testate grezza
+    con numeratore/denominatore espliciti (es. "3/4"), mai percentuale senza
+    conteggi. ``contesto_misura``: timestamp_inizio (time.time), durata_totale_s
+    misurata, modello/n_ctx letti SOLO da attributi client gia' in memoria
+    (nessuna chiamata extra al modello; non disponibili = None + motivo).
+    Un'eccezione a una profondita' produce una riga con esito False + errore
+    tipo/messaggio, la misura si ferma e l'eccezione PROPAGA come prima
+    (comportamento invariato): l'evidenza viene aggiornata prima di propagare.
     """
+    _src_prof = "default_dichiarato" if max_profondita is None else "parametro"
+    _src_budget = "default_dichiarato" if budget_tokens is None else "parametro"
+    if max_profondita is None:
+        max_profondita = CALIBRA_NAV_MAX_PROFONDITA
+    if budget_tokens is None:
+        budget_tokens = CALIBRA_NAV_BUDGET_TOKEN
+    ev = {"tetto_strumento": {
+              "max_profondita": int(max_profondita),
+              "sorgente_max_profondita": _src_prof,
+              "budget_tokens": int(budget_tokens),
+              "sorgente_budget": _src_budget},
+          "profondita_misurata": 0, "tetto_raggiunto": False,
+          "max_hops_formula": "profondita + CALIBRA_NAV_HOPS_EXTRA (%d)" % CALIBRA_NAV_HOPS_EXTRA,
+          "max_hops_extra": CALIBRA_NAV_HOPS_EXTRA,
+          "profondita_testate": [], "fallita_a_profondita": None,
+          "curva": []}
+    ultimo_calibra_navigazione.clear()
+    ultimo_calibra_navigazione.update(ev)
+    _t_inizio_wall = time.time()
+    _t_inizio = time.monotonic()
+
+    def _chiudi_evidenza():
+        trovate = sum(1 for r in ev["curva"] if r["esito"])
+        testate = len(ev["curva"])
+        ev["accuratezza"] = {"trovate": trovate, "testate": testate,
+                             "frazione": "%d/%d" % (trovate, testate)}
+        # modello/n_ctx: sola lettura di attributi gia' in memoria, zero probe.
+        modello = getattr(client, "model", None) or getattr(client, "_model_seen", None) or None
+        n_ctx = getattr(client, "n_ctx", None)
+        ev["contesto_misura"] = {
+            "timestamp_inizio": _t_inizio_wall,
+            "durata_totale_s": time.monotonic() - _t_inizio,
+            "modello": modello,
+            "n_ctx": n_ctx,
+            "modello_sorgente": "attributo client" if modello else "non letto: nessuna chiamata extra",
+            "n_ctx_sorgente": "attributo client" if n_ctx is not None else "non letto: nessuna chiamata extra"}
+
     limite = 0
     for prof in range(1, max_profondita + 1):
         ago = "%04d" % (int.from_bytes(os.urandom(2), "big") % 9000 + 1000)
@@ -1342,18 +2065,55 @@ def calibra_navigazione(client, max_profondita=10, budget_tokens=1500,
                               summary="Contenitore, ha un sotto-ramo",
                               text="Questa sezione rimanda al suo sotto-ramo.",
                               children=[nodo])
-        import tempfile
-        with tempfile.TemporaryDirectory() as td:
-            tree = DocTree(Path(td))
-            session = "%s_%d" % (session_prefix, prof)
-            tree.save(session, [nodo])
-            out = naviga(client, tree, session,
-                        "Qual e' il codice di verifica?",
-                        budget_tokens=budget_tokens, max_hops=prof + 2)
-            if ago in out.get("text", ""):
-                limite = prof
+        riga = {"profondita": prof, "figli_per_nodo": 1, "esito": False,
+                "durata_s": None, "max_hops": prof + CALIBRA_NAV_HOPS_EXTRA,
+                "budget_tokens": int(budget_tokens),
+                "hops_usati": None, "nodi_letti": None, "stopped": None}
+        ev["curva"].append(riga)
+        _t_nav = None
+        try:
+            import tempfile
+            with tempfile.TemporaryDirectory() as td:
+                tree = DocTree(Path(td))
+                session = "%s_%d" % (session_prefix, prof)
+                tree.save(session, [nodo])
+                _t_nav = time.monotonic()
+                out = naviga(client, tree, session,
+                            "Qual e' il codice di verifica?",
+                            budget_tokens=budget_tokens, max_hops=prof + CALIBRA_NAV_HOPS_EXTRA)
+                riga["durata_s"] = time.monotonic() - _t_nav
+                meta = out.get("meta") or {}
+                riga["hops_usati"] = meta.get("hops")
+                _nodi = meta.get("nodes_read")
+                riga["nodi_letti"] = len(_nodi) if isinstance(_nodi, list) else None
+                riga["stopped"] = meta.get("stopped")
+                ev["profondita_testate"].append(prof)
+                riga["esito"] = ago in out.get("text", "")
+                if riga["esito"]:
+                    limite = prof
+                else:
+                    ev["fallita_a_profondita"] = prof
+                    break
+        except Exception as exc:
+            # La propagazione resta quella storica: si registra la riga
+            # nell'evidenza, poi si rilancia senza cambiare il comportamento.
+            if _t_nav is not None:
+                riga["durata_s"] = time.monotonic() - _t_nav
             else:
-                break
+                riga["durata_nota"] = "naviga non avviata: errore prima della chiamata"
+            riga["errore"] = {"tipo": type(exc).__name__, "messaggio": str(exc)}
+            ev["profondita_testate"].append(prof)
+            ev["profondita_misurata"] = limite
+            ev["errore"] = {"profondita": prof, "tipo": type(exc).__name__, "messaggio": str(exc)}
+            _chiudi_evidenza()
+            ultimo_calibra_navigazione.update(ev)
+            raise
+    ev["profondita_misurata"] = limite
+    # Tetto raggiunto = tutte le profondita' fino al tetto strumento passate:
+    # la misura si e' fermata al tetto, non ha misurato la capacita' vera.
+    ev["tetto_raggiunto"] = bool(ev["profondita_testate"]) and ev["fallita_a_profondita"] is None and limite == int(max_profondita)
+    _chiudi_evidenza()
+    ultimo_calibra_navigazione.update(ev)
     return limite
 
 
@@ -1401,7 +2161,47 @@ def _schema_for(tg, wins):
     return head + "Format strictly as:\n" + lines + "\n"
 
 
-def _ask_windows(client,wins,tg,question,max_tokens,temperature,room,registry=None,locator=None):
+def _valida_output_max(output_max):
+    """None ok; altrimenti solo int vero > 0 (bool/float/stringa/NaN/0/negativi: ValueError)."""
+    if output_max is None:
+        return None
+    if isinstance(output_max, bool) or not isinstance(output_max, int) or output_max <= 0:
+        raise ValueError("output_max deve essere None o un int > 0, ricevuto %r" % (output_max,))
+    return output_max
+
+
+def _ask_windows(client,wins,tg,question,max_tokens,temperature,room,registry=None,locator=None,output_max=None):
+    """Nessun cap output universale (ASK_WINDOWS_OUTPUT_MAX = None, nome
+    mantenuto per compatibilita' import): il cap deriva da answer_tokens del
+    profilo calibra o dal max_tokens esplicito del chiamante, gia' riservato
+    nel calcolo room di ask_stepwise: politica answer_tokens dichiarata nel
+    profilo, non una misura nuova. ``output_max`` esplicito (validato: None o
+    int > 0) puo' solo abbassare il cap, mai alzarlo oltre il budget risposta.
+    Il taglio non e' silenzioso: ``ultimo_ask_windows`` (ultima chiamata)
+    dichiara max_tokens_richiesto, max_tokens_usato, cap_applicato, output_max,
+    sorgente_output_max, room e campi_schema (conteggio campi del tail dopo
+    ':', solo dichiarazione: non cambia il cap). Tagliato != assente.
+    """
+    output_max = _valida_output_max(output_max)
+    richiesto = int(max_tokens)
+    if output_max is None:
+        cap = richiesto
+        sorgente = "answer_tokens_profilo_o_max_tokens_chiamante"
+    else:
+        cap = min(richiesto, output_max)
+        sorgente = "chiamante"
+    usato = cap
+    _tail_schema = str(tg).rsplit(':', 1)[-1]
+    _campi_schema = [x.strip() for x in re.split(r'\s+e\s+|,|\s+and\s+|&', _tail_schema) if x.strip()]
+    ultimo_ask_windows.clear()
+    ultimo_ask_windows.update({
+        "max_tokens_richiesto": richiesto, "max_tokens_usato": usato,
+        "cap_applicato": usato < richiesto,
+        "output_max": output_max,
+        "sorgente_output_max": sorgente,
+        "room": room,
+        "campi_schema": max(1, len(_campi_schema)),
+    })
     out,calls,biggest=[],0,0
     for batch in _fit_batches(wins,room):
             if False and registry:
@@ -1416,7 +2216,7 @@ def _ask_windows(client,wins,tg,question,max_tokens,temperature,room,registry=No
                             + "Copy exact text. If none, reply NOT FOUND.")
 
             biggest = max(biggest, len(p))
-            r = client.chat_full(prompt=p, max_tokens=min(int(max_tokens), 128),
+            r = client.chat_full(prompt=p, max_tokens=usato,
                                  temperature=temperature, continua=True)
             calls += 1
             out.append((tg, (r.text or "").strip()))
@@ -1455,9 +2255,28 @@ def _score_windows(wins, q, cap=None):
 
     Training-free, CPU-only. A window sharing more query terms ranks higher.
     Deterministic: no model call, no external dependency.
+
+    Politica dichiarata (punto 07u, voce 6.11), non misura: parole query di
+    almeno SCORE_PAROLA_MIN (4) caratteri; formula IDF = 1 + (n - count) /
+    (1 + count), con n = numero finestre (guardia 1 se vuoto) e count =
+    finestre che contengono la parola. Ordinamento per score, parita' stabili
+    in ordine documento. Evidenza additiva in ``ultimo_score_finestre``: n,
+    conteggi df, idf e score grezzi delle finestre mostrate; scartato !=
+    assente, le finestre restano su disco.
     """
-    q_words = [w.lower() for w in re.findall(r"[a-z0-9]{4,}", q)]
+    q_words = [w.lower() for w in re.findall(r"[a-z0-9]{%d,}" % SCORE_PAROLA_MIN, q)]
+    ultimo_score_finestre.clear()
+    ultimo_score_finestre.update({
+        "parola_min": SCORE_PAROLA_MIN,
+        "formula_idf": "1 + (n - count) / (1 + count)",
+        "parole_query": list(q_words),
+        "cap": cap, "n": len(wins) or 1,
+        "finestre_input": len(wins), "finestre_output": 0, "finestre_scartate": 0,
+        "df": {}, "idf": {}, "score_mostrati": [], "motivo": "",
+    })
     if not q_words:
+        ultimo_score_finestre.update({
+            "finestre_output": len(wins), "motivo": "nessuna parola query >= %d caratteri: ordine invariato" % SCORE_PAROLA_MIN})
         return list(wins)
     df = {}
     for word in q_words:
@@ -1470,18 +2289,34 @@ def _score_windows(wins, q, cap=None):
         score = sum(idf.get(word, 0.0) * w_low.count(word) for word in q_words)
         scored.append((-score, len(w), w))
     scored.sort(key=lambda t: t[0])  # stable: ties keep document order, not length/alpha
+    kept = scored
     if cap is not None and 0 < cap < len(scored):
         cutoff = scored[cap - 1][0]
         # Do not split a score tie: keep every window tied with the cutoff.
-        return [w for s, _, w in scored if s <= cutoff]
-    return [w for _, _, w in scored]
+        kept = [t for t in scored if t[0] <= cutoff]
+    ultimo_score_finestre.update({
+        "finestre_output": len(kept), "finestre_scartate": len(scored) - len(kept),
+        "df": dict(df), "idf": dict(idf),
+        "score_mostrati": [{"score": -s, "char": l} for s, l, _w in kept]})
+    return [w for _, _, w in kept]
 
 
-def _dedup_by_overlap(wins, threshold=0.5):
+def _dedup_by_overlap(wins, threshold=None):
     """Drop windows overlapping a kept window by more than `threshold`.
 
     Overlap is measured on word sets. Deterministic, O(n^2) but n is small.
+
+    Funzione FUORI dal percorso stepwise (punto 07t, voce 6.5): grep di tutti
+    i .py del package (client, memory, docs, rami, ram_guard, __main__,
+    __init__) = ZERO consumatori, solo questa definizione e il commento storico
+    in ask_stepwise che ne dichiara la rimozione dal percorso. API mantenuta,
+    non rimossa. La soglia DEDUP_SOGLIA_OVERLAP (0.5) e' politica dichiarata,
+    non misura; se chiamata, ``ultimo_dedup`` dichiara input/output/scartati,
+    soglia e sorgente: scartato != assente.
     """
+    _src_threshold = "default_dichiarato" if threshold is None else "chiamante"
+    if threshold is None:
+        threshold = DEDUP_SOGLIA_OVERLAP
     out = []
     for w in wins:
         w_set = set(w.split())
@@ -1495,6 +2330,13 @@ def _dedup_by_overlap(wins, threshold=0.5):
                 break
         if keep:
             out.append(w)
+    ultimo_dedup.clear()
+    ultimo_dedup.update({
+        "finestre_input": len(wins), "finestre_output": len(out),
+        "finestre_scartate": len(wins) - len(out),
+        "threshold": float(threshold),
+        "sorgente_threshold": _src_threshold,
+    })
     return out
 
 def _synth_rows(targets, found, evidence=None):
@@ -1621,11 +2463,16 @@ def _sent_end(doc, i):
 
 
 def _looks_like_heading(s):
-    """ALL-CAPS, few words: a title, not a sentence. Measured 6/6 vs 0/6."""
+    """ALL-CAPS, few words: a title, not a sentence.
+
+    Soglie HEADING_* politica dichiarata (punto 07t, voce 6.6), non misura:
+    maiuscole > HEADING_MAIUSCOLE_SOGLIA (0.90) e parole <= HEADING_PAROLE_MAX
+    (3), valori storici invariati.
+    """
     t = s.strip()
     a = sum(c.isalpha() for c in t)
     u = sum(c.isupper() for c in t if c.isalpha())
-    return bool(a) and u / a > 0.9 and len(t.split()) <= 3
+    return bool(a) and u / a > HEADING_MAIUSCOLE_SOGLIA and len(t.split()) <= HEADING_PAROLE_MAX
 
 
 def _orphan(w, q):
@@ -1759,15 +2606,39 @@ def _partial_windows(documento, low, q, rc, per_target):
     Python propone finestre verbatim intorno alle occorrenze delle parole
     del target (con sinonimi minimi), punteggio per termini distinti presenti.
     Nessuna compressione, nessuna invenzione: il modello decide sulle finestre.
+
+    Politica dichiarata (punto 07u, voce 6.7), non misura: occorrenze per
+    termine fino a PARTIAL_OCCORRENZE_MAX; half = max(PARTIAL_HALF_MIN,
+    min(PARTIAL_HALF_MAX, rc // PARTIAL_HALF_DIVISORE)) con rc reale accanto
+    nell'evidenza; punteggio distinct*PARTIAL_PESO_DISTINCT + rari
+    (len >= PARTIAL_TERMINE_RARO_MIN, peso PARTIAL_PESO_RARO) + bonus
+    URL/localhost/porta + min(hits, PARTIAL_HITS_MAX); risultati
+    max(PARTIAL_RISULTATI_MIN, min(PARTIAL_RISULTATI_MAX, per_target)).
+    Evidenza additiva in ``ultimo_partial_windows``: tagliato/omesso !=
+    assente, conteggi dichiarati, il testo integrale resta su disco.
     """
+    half = max(PARTIAL_HALF_MIN, min(PARTIAL_HALF_MAX, rc // PARTIAL_HALF_DIVISORE))
+    ultimo_partial_windows.clear()
+    ultimo_partial_windows.update({
+        "rc": int(rc), "per_target": int(per_target),
+        "half": half,
+        "half_formula": "max(%d, min(%d, rc // %d))" % (PARTIAL_HALF_MIN, PARTIAL_HALF_MAX, PARTIAL_HALF_DIVISORE),
+        "occorrenze_max_per_termine": PARTIAL_OCCORRENZE_MAX,
+        "risultati_max": max(PARTIAL_RISULTATI_MIN, min(PARTIAL_RISULTATI_MAX, per_target)),
+        "occorrenze_totali": 0, "occorrenze_tagliate": 0,
+        "risultati_totali": 0, "risultati_mostrati": 0, "risultati_omessi": 0,
+        "motivo": "",
+    })
     words = [w for w in re.findall(r"[a-z0-9à-ù_]{3,}", q) if w not in _STOP_QUERY]
     if not words:
+        ultimo_partial_windows["motivo"] = "nessuna parola del target dopo le stopword"
         return []
     # Un codice/identificatore nel target che non esiste nel documento
     # significa assente: niente finestre parziali che facciano rispondere
     # con il codice di un altro target.
     for tok in re.findall(r"[a-z]{2,}[-_][a-z0-9]{3,}", q):
         if tok not in low:
+            ultimo_partial_windows["motivo"] = "codice %r assente nel documento" % tok
             return []
     terms = []
     for w in words:
@@ -1775,18 +2646,25 @@ def _partial_windows(documento, low, q, rc, per_target):
         terms.extend(_SYNONYMS.get(w, ()))
     terms = list(dict.fromkeys(terms))
     positions = []
+    occorrenze_tagliate = 0
     for term in terms:
         start, count = 0, 0
-        while count < 200:
+        while count < PARTIAL_OCCORRENZE_MAX:
             k = low.find(term, start)
             if k < 0:
                 break
             positions.append(k)
             start = k + len(term)
             count += 1
+        else:
+            # Tetto raggiunto: le occorrenze oltre il tetto sono contate e
+            # dichiarate, non aggiunte (decisione invariata). count() dalla
+            # posizione corrente ha la stessa semantica non-sovrapposta del
+            # ciclo find/start += len(term).
+            occorrenze_tagliate += low.count(term, start)
     if not positions:
+        ultimo_partial_windows["motivo"] = "nessuna occorrenza dei termini"
         return []
-    half = max(200, min(600, rc // 2))
     scored, seen = [], set()
     for k in positions:
         a, b = max(0, k - half), min(len(documento), k + half)
@@ -1797,13 +2675,13 @@ def _partial_windows(documento, low, q, rc, per_target):
         distinct = sum(1 for t in terms if t in w_low)
         hits = sum(w_low.count(t) for t in terms)
         # Termini rari/lunghi (codici, costanti) pesano piu delle parole comuni.
-        rare = sum(2 for t in terms if len(t) >= 8 and t in w_low)
+        rare = sum(PARTIAL_PESO_RARO for t in terms if len(t) >= PARTIAL_TERMINE_RARO_MIN and t in w_low)
         # Una definizione/assegnazione con URL o numero e quasi sempre il
         # valore cercato, non una menzione in prosa.
-        assign = 15 if re.search(r"=\s*[\"']?https?://", w_low) else 0
-        assign += 20 if ("127.0.0.1" in w_low or "localhost" in w_low) else 0
-        numeric = 5 if re.search(r":\d{2,5}\b", w_low) else 0
-        scored.append((-(distinct * 10 + rare + assign + numeric + min(hits, 20)), a, documento[a:b].replace("\n", " ")))
+        assign = PARTIAL_BONUS_URL if re.search(r"=\s*[\"']?https?://", w_low) else 0
+        assign += PARTIAL_BONUS_LOCALHOST if ("127.0.0.1" in w_low or "localhost" in w_low) else 0
+        numeric = PARTIAL_BONUS_PORTA if re.search(r":\d{2,5}\b", w_low) else 0
+        scored.append((-(distinct * PARTIAL_PESO_DISTINCT + rare + assign + numeric + min(hits, PARTIAL_HITS_MAX)), a, documento[a:b].replace("\n", " ")))
     scored.sort()
     out, used = [], []
     for _score, a, w in scored:
@@ -1811,8 +2689,13 @@ def _partial_windows(documento, low, q, rc, per_target):
             continue
         used.append(a)
         out.append(w)
-        if len(out) >= max(1, min(4, per_target)):
+        if len(out) >= max(PARTIAL_RISULTATI_MIN, min(PARTIAL_RISULTATI_MAX, per_target)):
             break
+    ultimo_partial_windows.update({
+        "occorrenze_totali": len(positions), "occorrenze_tagliate": occorrenze_tagliate,
+        "risultati_totali": len(scored), "risultati_mostrati": len(out),
+        "risultati_omessi": len(scored) - len(out),
+    })
     return out
 
 
@@ -1821,11 +2704,34 @@ def _find_windows(documento, low, q, window, max_tokens, rc, per_target, par_sep
 
     Extracted unchanged from ask_stepwise so a paired target can run it twice
     (locator + asked) and merge the two channels.
+
+    Politica dichiarata (punto 07u, voce 6.8), non misura: fuzzy su parole di
+    almeno FIND_WINDOWS_PAROLA_MIN caratteri, vicinato rc //
+    FIND_WINDOWS_VICINATO_DIVISORE per lato; aggiustamento bordi entro rc //
+    FIND_WINDOWS_BORDO_DIVISORE e al massimo FIND_WINDOWS_BORDO_MAX_CHAR
+    caratteri; quando la frase esatta e' assente il fallback parziale si
+    unisce alle prime FIND_WINDOWS_FALLBACK_RISULTATI finestre del canale.
+    Evidenza additiva in ``ultimo_find_windows``: ingressi reali, fuzzy e
+    fallback usati True/False, finestre totali/restituite/omesse dal taglio
+    del fallback (omesso != assente, il testo integrale resta su disco).
     """
+    ultimo_find_windows.clear()
+    ultimo_find_windows.update({
+        "rc": int(rc), "per_target": int(per_target), "window": int(window),
+        "parola_min": FIND_WINDOWS_PAROLA_MIN,
+        "vicinato_char": rc // FIND_WINDOWS_VICINATO_DIVISORE,
+        "bordo_ricerca_char": rc // FIND_WINDOWS_BORDO_DIVISORE,
+        "bordo_max_char": FIND_WINDOWS_BORDO_MAX_CHAR,
+        "fallback_risultati_max": FIND_WINDOWS_FALLBACK_RISULTATI,
+        "fuzzy_usato": False, "fallback_partial_usato": False,
+        "finestre_totali": 0, "finestre_omesse_fallback": 0,
+        "finestre_restituite": 0, "motivo": "",
+    })
     # An empty search string matches at every position with hit=0:
     # the cursor never advances. No query, no windows (also covers
     # an empty asked in a paired target, since each channel calls this).
     if not q or not q.strip():
+        ultimo_find_windows["motivo"] = "query vuota: nessuna finestra"
         return []
     q = q.lower()
     wins, start, seen = [], 0, set()
@@ -1841,12 +2747,13 @@ def _find_windows(documento, low, q, window, max_tokens, rc, per_target, par_sep
             # Fuzzy is the fallback for THIS occurrence, not only the first:
             # gating it on `wins` stopped after one window even when the exact
             # target appears nowhere in the document.
-            words = [w for w in re.findall(r"[a-z0-9à-ù]{3,}", q) if w not in {"del", "di", "il", "la", "le", "che", "per", "con", "una", "uno"}]
+            words = [w for w in re.findall(r"[a-z0-9à-ù]{%d,}" % FIND_WINDOWS_PAROLA_MIN, q) if w not in {"del", "di", "il", "la", "le", "che", "per", "con", "una", "uno"}]
             if words:
+                ultimo_find_windows["fuzzy_usato"] = True
                 hit = len(words[0])
                 k = low.find(words[0], start)
                 while k >= 0:
-                    nearby = low[max(0, k-(rc//32)):k+(rc//32)]
+                    nearby = low[max(0, k-(rc//FIND_WINDOWS_VICINATO_DIVISORE)):k+(rc//FIND_WINDOWS_VICINATO_DIVISORE)]
                     if all(w in nearby for w in words[1:]):
                         break
                     k = low.find(words[0], k + 1)
@@ -1876,10 +2783,10 @@ def _find_windows(documento, low, q, window, max_tokens, rc, per_target, par_sep
             b = min(len(documento), k + hit + window // 2)
             # Aggiusta i bordi per non tagliare parole a meta'
             if a > 0:
-                space = documento.find(" ", a, a + (rc//64))
-                if space != -1 and space < a + 40: a = space + 1
+                space = documento.find(" ", a, a + (rc//FIND_WINDOWS_BORDO_DIVISORE))
+                if space != -1 and space < a + FIND_WINDOWS_BORDO_MAX_CHAR: a = space + 1
             if b < len(documento):
-                space = documento.rfind(" ", max(a, b - (rc//64)), b)
+                space = documento.rfind(" ", max(a, b - (rc//FIND_WINDOWS_BORDO_DIVISORE)), b)
                 if space != -1: b = space
                 
         # Never cut inside a JSON/array block (keeps code intact).
@@ -1905,12 +2812,24 @@ def _find_windows(documento, low, q, window, max_tokens, rc, per_target, par_sep
     if wins:
         # Frase esatta assente: le finestre fuzzy possono essere quelle
         # sbagliate (parole comuni altrove). Unisci il fallback parziale
-        # invece di fidarsi del primo canale.
+        # invece di fidarsi del primo canale. Le finestre del canale oltre
+        # FIND_WINDOWS_FALLBACK_RISULTATI sono tagliate e DICHIARATE.
         if q not in low:
             extra = _partial_windows(documento, low, q, rc, per_target)
-            return list(dict.fromkeys(extra + wins[:3]))
+            out = list(dict.fromkeys(extra + wins[:FIND_WINDOWS_FALLBACK_RISULTATI]))
+            ultimo_find_windows.update({
+                "fallback_partial_usato": True,
+                "finestre_totali": len(wins),
+                "finestre_omesse_fallback": max(0, len(wins) - FIND_WINDOWS_FALLBACK_RISULTATI),
+                "finestre_restituite": len(out),
+            })
+            return out
+        ultimo_find_windows.update({"finestre_totali": len(wins), "finestre_restituite": len(wins)})
         return wins
-    return _partial_windows(documento, low, q, rc, per_target)
+    ultimo_find_windows["fallback_partial_usato"] = True
+    out = _partial_windows(documento, low, q, rc, per_target)
+    ultimo_find_windows["finestre_restituite"] = len(out)
+    return out
 
 def _evidence_for(val, wins, locator=None):
     """The document line containing the accepted value, verbatim: a bare value
@@ -1951,6 +2870,16 @@ def _norm_sep(s: str) -> str:
     return " ".join(s.split())
 
 
+_MD_EDGE = re.compile(r"^[\s*_`]+|[\s*_`]+$")
+
+
+def _strip_md_edge(s: str) -> str:
+    # Markdown ai bordi (*, **, _, __, backtick) e' formattazione, non
+    # contenuto: pulizia prima del giudizio, valore nudo verificato.
+    # Gli underscore interni agli identificatori non si toccano.
+    return _MD_EDGE.sub("", str(s))
+
+
 def _grounded_value(val, wins):
     """Keep only the parts of val that the evidence actually supports.
 
@@ -1960,12 +2889,13 @@ def _grounded_value(val, wins):
     between them may differ (",", "/", "=", " e ", " + ", ...): see _norm_sep.
     In the latter case the verified components are kept individually, not the
     hybrid line. Whitespace and case are normalised; paraphrase is not
-    accepted: no new word may appear.
+    accepted: no new word may appear. Edge Markdown (*, **, _, __, backticks)
+    is formatting, not content: stripped before judging, bare value kept.
     """
     hay = _norm_sep(" ".join(str(w) for w in wins))
     kept = []
     for seg in re.split(r"[\n|;]+", str(val)):
-        seg = seg.strip()
+        seg = _strip_md_edge(seg.strip())
         v = _norm_sep(seg)
         if not v or v in ("not found", "missing", "none", "null"):
             continue
@@ -1975,11 +2905,15 @@ def _grounded_value(val, wins):
         # Etichetta schema ("valore: 5.0.2", "codice: QL-1"): giudica il
         # valore dopo i due punti, l etichetta non sta nel documento.
         if ": " in seg:
-            _val = _norm_sep(seg.split(": ", 1)[1])
+            _raw = seg.split(": ", 1)[1].strip()
+            _bare = _strip_md_edge(_raw)
+            _val = _norm_sep(_bare)
             if _val and _val in hay:
-                kept.append(seg)
+                # Nessuna formattazione: riga storica invariata; se pulita,
+                # resta solo il valore nudo verificato.
+                kept.append(_bare if _bare != _raw else seg)
                 continue
-        parts = [p.strip() for p in re.split(r",|;| / |/| = |=| - | e | and | \+ ", seg) if p.strip()]
+        parts = [_strip_md_edge(p.strip()) for p in re.split(r",|;| / |/| = |=| - | e | and | \+ ", seg) if p.strip()]
         norms = [_norm_sep(p) for p in parts]
         if len(parts) >= 2 and all(n and n in hay for n in norms):
             kept.extend(parts)
@@ -2000,20 +2934,46 @@ def _targets_deterministic(question: str) -> List[Any]:
 
     Righe elenco ("- ", "* ", "1.", "1)") diventano target; una riga
     "ID (ancora): richiesta" diventa la coppia (ancora, richiesta).
+
+    Politica dichiarata (punto 07u, voce 6.9), non misura: item da
+    TARGET_ITEM_MIN a TARGET_ITEM_MAX caratteri, massimo TARGET_MAX target
+    (le coppie ancora/richiesta non hanno filtro lunghezza, come sempre).
+    Gli scarti sono contati e dichiarati in ``ultimo_target`` (ricevuti/tenuti/
+    scartati per lunghezza o numero): scartato != assente. La scansione
+    continua oltre il tetto solo per contare gli scarti: la lista restituita
+    e' identica a quella storica.
     """
     out: List[Any] = []
+    righe_elenco, coppie, scartati_lunghezza, scartati_numero = 0, 0, 0, 0
     for ln in str(question or "").splitlines():
         m = _TARGET_LINE.match(ln)
         if not m:
             continue
+        righe_elenco += 1
         item = m.group(1).strip()
         p = _TARGET_PAIR.match(item)
         if p:
+            coppie += 1
+            if len(out) >= TARGET_MAX:
+                scartati_numero += 1
+                continue
             out.append((p.group(2).strip(), p.group(3).strip()))
-        elif 2 < len(item) <= 120:
+        elif TARGET_ITEM_MIN <= len(item) <= TARGET_ITEM_MAX:
+            if len(out) >= TARGET_MAX:
+                scartati_numero += 1
+                continue
             out.append(item)
-        if len(out) >= 8:
-            break
+        else:
+            scartati_lunghezza += 1
+    ultimo_target.clear()
+    ultimo_target.update({
+        "sorgente": "deterministico",
+        "ricevuti": righe_elenco, "tenuti": len(out),
+        "scartati_lunghezza": scartati_lunghezza, "scartati_numero": scartati_numero,
+        "coppie": coppie,
+        "item_min": TARGET_ITEM_MIN, "item_max": TARGET_ITEM_MAX,
+        "target_max": TARGET_MAX,
+    })
     return out
 
 
@@ -2026,20 +2986,32 @@ def _stepwise_dir() -> Optional[Path]:
         return None
 
 
-def _stepwise_job_id(documento, question, targets, max_tokens, window, per_target, temperature) -> str:
+def _stepwise_job_id(documento, question, targets, max_tokens, window, per_target, temperature, output_max=None) -> str:
     manifest = {"doc": hashlib.sha256(str(documento).encode("utf-8", "replace")).hexdigest(),
                 "question": str(question),
                 "targets": [list(t) if isinstance(t, (tuple, list)) else t for t in targets],
                 "max_tokens": max_tokens, "window": window, "per_target": per_target,
-                "temperature": temperature}
+                "temperature": temperature, "output_max": output_max}
     return hashlib.sha256(json.dumps(manifest, sort_keys=True, ensure_ascii=False)
                           .encode("utf-8", "replace")).hexdigest()[:24]
 
 
 def ask_stepwise(client, documento: str, question: str, *, targets=None,
                  max_tokens: Optional[int] = None, window: Optional[int] = None, per_target: Optional[int] = None,
-                 temperature: float = 0.0) -> Dict[str, Any]:
+                 temperature: float = TEMPERATURA_STEPWISE, output_max: Optional[int] = None) -> Dict[str, Any]:
     """One target at a time, each in a FRESH context. Python keeps the findings.
+
+    ``temperature`` default TEMPERATURA_STEPWISE (0.0): politica di qualita'
+    dichiarata (punto07p 4.1), non una misura.
+
+    ``output_max`` keyword pubblico (None o int > 0, validato subito con
+    ValueError prima di ogni chiamata modello): passato a entrambe le chiamate
+    finestre, puo' solo abbassare il cap derivato da answer_tokens/room, mai
+    alzarlo. Entra nel manifest del checkpoint: cap diversi non si mescolano.
+    meta["ask_windows"] = dict(ultimo_ask_windows) in tutti i ritorni dopo le
+    chiamate finestre (found/NOT FOUND/stopped); nei ritorni non fattibile e'
+    {"cap_applicato": False, "sorgente_output_max": "non_chiamato"} (scelta
+    dichiarata: cap non applicato, modello mai chiamato).
 
     The model never has to remember what it already did: every sub-task starts
     with an empty history and sees only the verbatim windows for ITS target.
@@ -2054,31 +3026,105 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
     resumes an INTERRUPTED run from the checkpoint (a completed run is marked
     complete and never replayed). BOCCONCINI_NO_CHECKPOINT=1 disables it.
     """
+    output_max = _valida_output_max(output_max)
     low = documento.lower()
+    # 1 messaggio = prompt singolo per batch di finestre (chat_full senza system).
+    _p = matrioska_profile(client, n_messages=1)
+    if not _p.get("fattibile", True):
+        return {"text": "", "meta": {"targets": [], "label_map": {}, "findings": [],
+                                     "sub_calls": 0, "biggest_prompt_chars": 0,
+                                     "found_count": 0, "not_found_count": 0, "ungrounded_count": 0,
+                                     "synth_tokens": 0, "supplement_calls": 0, "repair_calls": 0,
+                                     "synth_valid": False, "fattibile": False,
+                                     "stopped": "non fattibile: " + _p.get("motivo", ""),
+                                     "ask_windows": {"cap_applicato": False, "sorgente_output_max": "non_chiamato"},
+                                     "checkpoint_resumed": 0, "checkpoint_path": None}}
+    # 6.10: nessun fallback 2000/12: valori espliciti del chiamante sempre
+    # rispettati; campo profilo None/mancante senza parametro => non fattibile
+    # dichiarato con i nomi dei campi, modello NON chiamato.
     if max_tokens is None:
-        max_tokens = matrioska_profile(client)["answer_tokens"]
-    _p=matrioska_profile(client)
+        max_tokens = _p.get("answer_tokens")
     if window is None:
-        window = _p.get("window_max_chars", 2000)
+        window = _p.get("window_max_chars")
     if per_target is None:
-        per_target = _p.get("windows_per_target", 12)
-    if not targets:
+        per_target = _p.get("windows_per_target")
+    mancanti = [(campo, param) for campo, param, val in (
+        ("answer_tokens", "max_tokens", max_tokens),
+        ("window_max_chars", "window", window),
+        ("windows_per_target", "per_target", per_target)) if val is None]
+    if mancanti:
+        return {"text": "", "meta": {"targets": [], "label_map": {}, "findings": [],
+                                     "sub_calls": 0, "biggest_prompt_chars": 0,
+                                     "found_count": 0, "not_found_count": 0, "ungrounded_count": 0,
+                                     "synth_tokens": 0, "supplement_calls": 0, "repair_calls": 0,
+                                     "synth_valid": False, "fattibile": False,
+                                     "stopped": ("non fattibile: il profilo non fornisce %s; "
+                                                 "passare %s espliciti o un client calibrato"
+                                                 % (", ".join(c for c, _ in mancanti),
+                                                    ", ".join(p for _, p in mancanti))),
+                                     "ask_windows": {"cap_applicato": False, "sorgente_output_max": "non_chiamato"},
+                                     "checkpoint_resumed": 0, "checkpoint_path": None}}
+    if int(per_target) < 1 or int(window) < 1:
+        return {"text": "", "meta": {"targets": [], "label_map": {}, "findings": [],
+                                     "sub_calls": 0, "biggest_prompt_chars": 0,
+                                     "found_count": 0, "not_found_count": 0, "ungrounded_count": 0,
+                                     "synth_tokens": 0, "supplement_calls": 0, "repair_calls": 0,
+                                     "synth_valid": False, "fattibile": False,
+                                     "stopped": ("non fattibile: windows_per_target=%s, window_max_chars=%s "
+                                                 "(usable_budget=%s): nessuna finestra presentabile"
+                                                 % (per_target, window, _p.get("usable_budget"))),
+                                     "ask_windows": {"cap_applicato": False, "sorgente_output_max": "non_chiamato"},
+                                     "checkpoint_resumed": 0, "checkpoint_path": None}}
+    if targets:
+        # Target del chiamante: nessun filtro storico, nulla scartato qui.
+        targets = list(targets)
+        ultimo_target.clear()
+        ultimo_target.update({"sorgente": "chiamante", "ricevuti": len(targets),
+                              "tenuti": len(targets),
+                              "scartati_lunghezza": 0, "scartati_numero": 0})
+    else:
         # Genitore deterministico: se la domanda elenca gia' i punti, Python
         # li legge; il modello serve solo quando l'elenco non c'e'.
+        # (evidenza in ultimo_target, scritta da _targets_deterministic)
         targets = _targets_deterministic(question)
     if not targets:
+        # 6.9: max_tokens e filtri da costanti dichiarate; gli scarti sono
+        # contati e dichiarati in ultimo_target, mai persi in silenzio.
         r = client.chat_full(prompt=("List the distinct items to find in this request, "
                                      "one per line, no numbering, no explanation.\nRequest: "
-                                     + question), max_tokens=60, temperature=0.0, continua=False)
-        targets = [re.sub(r"^\d+[\.\)\-]\s*", "", ln).strip(" -\t.") for ln in (r.text or "").splitlines()]
-        targets = [x for x in targets if 2 < len(x) <= 40][:8]
+                                     + question), max_tokens=TARGET_MODELLO_MAX_TOKENS, temperature=TEMPERATURA_STEPWISE, continua=False)
+        righe = [re.sub(r"^\d+[\.\)\-]\s*", "", ln).strip(" -\t.") for ln in (r.text or "").splitlines()]
+        validi = [x for x in righe if TARGET_MODELLO_ITEM_MIN <= len(x) <= TARGET_MODELLO_ITEM_MAX]
+        targets = validi[:TARGET_MAX]
+        ultimo_target.clear()
+        ultimo_target.update({
+            "sorgente": "modello",
+            "ricevuti": len(righe), "tenuti": len(targets),
+            "scartati_lunghezza": len(righe) - len(validi),
+            "scartati_numero": len(validi) - len(targets),
+            "item_min": TARGET_MODELLO_ITEM_MIN, "item_max": TARGET_MODELLO_ITEM_MAX,
+            "target_max": TARGET_MAX, "max_tokens_modello": TARGET_MODELLO_MAX_TOKENS,
+        })
     targets = list(targets)
     findings, calls, biggest = [], 0, 0
     first_pass_windows = {}
     evidence = {}
     ungrounded = []
     _tl=[_LEGGI,_CERCA,_SFOGLIA]+([_LEGGI_RAMO] if getattr(client,"spill",False) else [])
-    room=max(64,_p["usable_budget"]+furniture_tokens(client,_tl)-furniture_tokens(client,[])-int(max_tokens))
+    # 6.10: room reale, nessun pavimento 64: se non entra nessuna
+    # finestra, non fattibile dichiarato con i numeri, modello non chiamato.
+    room=_p["usable_budget"]+furniture_tokens(client,_tl)-furniture_tokens(client,[])-int(max_tokens)
+    if room < 1:
+        return {"text": "", "meta": {"targets": targets, "label_map": {}, "findings": [],
+                                     "sub_calls": 0, "biggest_prompt_chars": 0,
+                                     "found_count": 0, "not_found_count": 0, "ungrounded_count": 0,
+                                     "synth_tokens": 0, "supplement_calls": 0, "repair_calls": 0,
+                                     "synth_valid": False, "fattibile": False,
+                                     "stopped": ("non fattibile: room reale %d token < 1 "
+                                                 "(usable_budget=%s, max_tokens=%s): nessuna finestra presentabile"
+                                                 % (room, _p.get("usable_budget"), max_tokens)),
+                                     "ask_windows": {"cap_applicato": False, "sorgente_output_max": "non_chiamato"},
+                                     "checkpoint_resumed": 0, "checkpoint_path": None}}
     rc=int(room*_p["chars_per_token"])
     # Paragraph separator as found in THIS document: blank line, else newline
     par_sep = "\n\n" if "\n\n" in documento else "\n"
@@ -2090,7 +3136,7 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
     if os.environ.get("BOCCONCINI_NO_CHECKPOINT") != "1":
         try:
             from .ram_guard import load_checkpoint
-            job_id = _stepwise_job_id(documento, question, targets, max_tokens, window, per_target, temperature)
+            job_id = _stepwise_job_id(documento, question, targets, max_tokens, window, per_target, temperature, output_max)
             cdir = _stepwise_dir()
             if cdir is not None:
                 cp_path = cdir / (job_id + ".json")
@@ -2164,7 +3210,7 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
         # solo quando serve, nessuna finestra persa.
         registry=[f"{lab} ({k}): {v}" for lab,k,v in findings if v and v.strip() and v!="NOT FOUND"]
         try:
-            v,n,g=_ask_windows(client,wins,asked,question,max_tokens,temperature,room,registry,locator=locator)
+            v,n,g=_ask_windows(client,wins,asked,question,max_tokens,temperature,room,registry,locator=locator,output_max=output_max)
         except ModelError as exc:
             if getattr(exc, "kind", "") not in _STRONG_ERROR_KINDS:
                 raise
@@ -2203,7 +3249,7 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
             continue  # stesse finestre gia scandite: ripeterle e solo costo
         registry2=[f"{lab} ({k}): {v}" for lab,k,v in findings if v and v.strip() and v!="NOT FOUND"]
         try:
-            v2, n2, g2 = _ask_windows(client, w2, asked, question, max_tokens, temperature, room, registry2,locator=_loc)
+            v2, n2, g2 = _ask_windows(client, w2, asked, question, max_tokens, temperature, room, registry2,locator=_loc,output_max=output_max)
         except ModelError as exc:
             if getattr(exc, "kind", "") not in _STRONG_ERROR_KINDS:
                 raise
@@ -2227,6 +3273,7 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
                                                "sub_calls": calls, "biggest_prompt_chars": biggest,
                                                "found_count": 0, "not_found_count": len(targets),
                                                "stopped": stopped, "checkpoint_resumed": resumed,
+                                               "ask_windows": dict(ultimo_ask_windows),
                                                "checkpoint_path": str(cp_path) if cp_path else None}}
 
     righe, missing = _synth_rows(targets, found, evidence)
@@ -2240,24 +3287,54 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
     # ora la risposta e' il draft stesso, nessuna chiamata, nessuna repair.
     text = _fallback_synth(found, targets)
     synth_valid, synth_call, repair_calls = True, 0, 0
-    _pf = matrioska_profile(client)
+    _pf = matrioska_profile(client, n_messages=1)
     _pt = int(len(text) / _pf["chars_per_token"]) + furniture_tokens(client, [])
     synth_tokens = max(1, min(_pf["answer_tokens"], _pf["usable_budget"] - _pt))
     return {"text": text, "meta": {"targets": list(targets), "label_map": {f"N{i}": t for i, t in enumerate(targets, 1)}, "findings": findings,
                                     "sub_calls": calls + synth_call + repair_calls, "biggest_prompt_chars": biggest,
                                     "found_count": len(found), "not_found_count": not_found_count, "ungrounded_count": len(ungrounded), "synth_tokens": synth_tokens, "supplement_calls": supp, "repair_calls": repair_calls, "synth_valid": synth_valid,
                                     "stopped": stopped, "checkpoint_resumed": resumed,
+                                    "ask_windows": dict(ultimo_ask_windows),
                                     "checkpoint_path": str(cp_path) if cp_path else None}}
 
 
-def matrioska_profile(client=None, chars_per_token=None):
-    """Adaptive matrioska profile derived from archived cognitive/hardware data."""
+def matrioska_profile(client=None, chars_per_token=None, n_messages=None, politica=None):
+    """Raw measurements + derived profile, every field with formula/inputs/provenance.
+
+    "grezzo" holds the measurements actually used (sorgente/timestamp), reusing
+    client.profilo_grezzo() when available (zero cost, no probes). "derivato"
+    describes EVERY derived field: formula, ingressi, provenienza
+    (misurato/dichiarato/politica/assente) and stato. The flat fields keep their
+    names for existing callers, without hidden clamps.
+
+    No silent fallbacks: without client/n_ctx/cognitive the window is UNKNOWN
+    (raw None, fattibile False), never derived from 1200. Overhead is the real
+    measured per-message cost or assente (no fallback 8, no clamp 0..64);
+    reserve = furniture + overhead * n_messages, where n_messages is the real
+    message count declared by the calling path (None = not declared: the
+    missing components are listed in derivato["reserve"]). cpt keeps a measured
+    value above 3.2; physical validation is finite >0 and bool is never a
+    measure: an invalid hw measure is discarded and declared, an invalid
+    explicit chars_per_token raises ValueError. window_max_chars is a TOKEN
+    budget (usable//window_token_divisore, declared policy) converted with
+    the measured/declared cpt; without a valid cpt it is None (declared
+    infeasible for ask_stepwise unless window is explicit), never usable*2
+    with an implicit cpt. leaf_max_chars is likewise None without cpt.
+    max_facts/max_children/max_hops/max_calls/windows_per_target grow with
+    usable; their coefficients are named PROFILO_* POLICY defaults until
+    calibra_navigazione provides the measured curve, overridable per call
+    via politica={...} (validated, provenance in politica_profilo/derivato).
+    leaf_coeff = (usable - answer - usable//10) / usable, no clamp, no
+    64-token floor, no 0.35 fallback: leaf_room <= 0 is non fattibile.
+    """
     import os
-    raw = 1200
+    pol, pol_src = _valida_politica_profilo(politica)
+    raw = None
     cog = None
     n_ctx = 0
     hw = {}
-    source = "default"
+    source = "assente"
+    pg = {}
     if client is not None:
         try:
             info = client._info()
@@ -2268,55 +3345,205 @@ def matrioska_profile(client=None, chars_per_token=None):
             hw = dict(client._hw())
         except Exception:
             hw = {}
+        if callable(getattr(client, "profilo_grezzo", None)):
+            try:
+                pg = client.profilo_grezzo()
+            except Exception:
+                pg = {}
+    frazione_ctx = getattr(client, "ctx_margin", CTX_MARGIN)
     if os.environ.get("BOCCONCINI_NO_COGNITIVE") == "1":
-        raw = int(n_ctx * 0.92) if n_ctx else 1200
-        source = "n_ctx"
+        raw = finestra_utilizzabile(n_ctx, frazione_politica=frazione_ctx)["usable"] if n_ctx else None
+        source = "n_ctx" if n_ctx else "assente"
     else:
         try:
             cog = client._cog_stored()
         except Exception:
             cog = None
         try:
-            raw = int(client.working_budget(reserve=0))
-            source = "cognitive" if cog else ("n_ctx" if n_ctx else "fallback")
+            wb = int(client.working_budget(reserve=0))
+            if cog:
+                raw, source = wb, "cognitive"
+            elif n_ctx:
+                raw, source = wb, "n_ctx"
+            else:
+                raw, source = None, "assente"
         except Exception:
-            raw = int(n_ctx * 0.92) if n_ctx else 1200
-            source = "n_ctx" if n_ctx else "fallback"
-    overhead = float(hw.get("msg_overhead") or 8.0)
-    overhead = max(0.0, min(64.0, overhead))
-    cpt = float(chars_per_token) if chars_per_token is not None else min(3.2, float(hw.get("cpt") or 3.2))
-    cpt = max(1.0, cpt)
+            raw = finestra_utilizzabile(n_ctx, frazione_politica=frazione_ctx)["usable"] if n_ctx else None
+            source = "n_ctx" if n_ctx else "assente"
+
+    # Overhead: real measured per-message cost, no fallback 8, no clamp 0..64.
+    ovh_ts = hw.get("ts")
+    if "msg_overhead" not in hw:
+        overhead, ovh_src = None, "assente"
+    else:
+        overhead = float(hw["msg_overhead"])
+        if overhead < 0:
+            overhead, ovh_src = None, "assente (scarto: misura negativa)"
+        elif overhead > 64.0:
+            ovh_src = "misurato_degradato"
+        else:
+            ovh_src = "misurato"
+
+    # cpt: measured value stays as-is (a measure > 3.2 is NOT cut); physical
+    # validation finite >0, bool never a measure. Invalid hw measure ->
+    # discarded and declared; invalid explicit parameter -> ValueError.
+    # Without valid cpt: chars_per_token keeps the declared 3.2 estimate for
+    # token estimation only, but window_max_chars/leaf_max_chars are None.
+    cpt_scarto = ""
+    if chars_per_token is not None:
+        cpt_raw = _cpt_valido(chars_per_token)
+        if cpt_raw is None:
+            raise ValueError("chars_per_token=%r non valido (numero finito > 0, "
+                             "bool non e' una misura)" % (chars_per_token,))
+        cpt_src = "dichiarato (parametro)"
+    elif "cpt" in hw:
+        cpt_raw = _cpt_valido(hw["cpt"])
+        if cpt_raw is None:
+            cpt_scarto = "cpt hw=%r scartato (validazione fisica: finito > 0, bool mai misura)" % (hw["cpt"],)
+            cpt_src = "assente (scarto)"
+        else:
+            cpt_src = "misurato"
+    else:
+        cpt_raw, cpt_src = None, "assente"
+    if cpt_raw is None:
+        cpt = 3.2
+        cpt_prov = "dichiarato (default stima estimate_tokens; window/leaf chars None senza cpt)"
+    else:
+        cpt, cpt_prov = cpt_raw, cpt_src
+
+    n_msg = None if n_messages is None else max(0, int(n_messages))
     tl = [_LEGGI, _CERCA, _SFOGLIA] + ([_LEGGI_RAMO] if getattr(client, "spill", False) else [])
-    reserve = furniture_tokens(client, tl) + int(overhead * 8)
-    usable = max(384, int(raw) - reserve)
-    index_budget = max(160, usable // 4)
-    max_facts = max(3, index_budget // 120)
-    row_cost = 28 + 4 * max_facts
-    max_children = max(3, index_budget // max(24, row_cost))
-    answer_tokens = max(120, usable // 4)
-    # Coefficiente derivato, non fisso: spazio reale dopo risposta e margine.
-    # RAM/tempo possono ridurlo nel router; qui resta il massimo onesto.
-    leaf_room = usable - answer_tokens - max(64, usable // 10)
-    leaf_coeff = max(0.10, min(0.85, leaf_room / usable)) if usable else 0.35
-    leaf_tokens = max(180, int(usable * leaf_coeff))
-    leaf_chars = int(leaf_tokens * cpt)
-    # Parametri derivati linearmente da usable (senza soglie hardcoded)
-    max_hops = max(5, min(8, int(9 - (usable / 1000))))
-    max_calls = max(1, min(3, int(1 + usable / 3000)))
-    
-    # Nuovi parametri per le finestre di retrieval
-    windows_per_target = max(3, min(20, int(usable / 200)))
-    window_max_chars = max(200, min(2000, int(usable * 2)))
+    furn = furniture_tokens(client, tl)
+    msg_part = int(overhead * n_msg) if (overhead is not None and n_msg is not None) else 0
+    reserve = furn + msg_part
+    reserve_parziale = overhead is None or n_msg is None
+
+    if raw is None:
+        usable = index_budget = max_facts = row_cost = max_children = None
+        answer_tokens = leaf_tokens = leaf_chars = None
+        max_hops = max_calls = windows_per_target = window_max_chars = window_max_tokens = None
+        leaf_coeff = None
+        fattibile = False
+        motivo = ("profilo sconosciuto: nessuna finestra misurata o dichiarata "
+                  "(client assente o senza n_ctx/cognitivo); nessun fallback 1200")
+    else:
+        usable = int(raw) - reserve
+        index_budget = usable // pol["index_divisore"]
+        # token/fatto e row_base+row_per_fatto*fatti sono POLITICA dichiarata
+        # (nessuna misura per-fatto disponibile qui): niente minimo inventato.
+        max_facts = max(0, index_budget // pol["token_per_fatto"])
+        row_cost = pol["row_base"] + pol["row_per_fatto"] * max_facts
+        max_children = max(0, index_budget // row_cost) if row_cost > 0 else 0
+        answer_tokens = usable // pol["answer_divisore"]
+        # Coefficiente derivato, non fisso: spazio reale dopo risposta e
+        # margine usable//10 (frazione politica dichiarata, niente
+        # pavimento 64). Niente clamp 0.10..0.85, niente 0.35 se usable 0:
+        # leaf_room <= 0 resta negativo/zero e fattibile=False sotto.
+        # RAM puo' ridurlo nel router da picco/budget veri (punto06).
+        leaf_room = usable - answer_tokens - usable // pol["margine_divisore"]
+        leaf_coeff = (leaf_room / usable) if usable else None
+        leaf_tokens = int(usable * leaf_coeff) if leaf_coeff is not None else None
+        leaf_chars = int(leaf_tokens * cpt_raw) if (leaf_tokens is not None and cpt_raw is not None) else None
+        # Politica dichiarata in attesa della curva di calibra_navigazione (0.5):
+        # crescono con usable, calano sotto i vecchi minimi su finestra piccola.
+        max_hops = max(0, pol["hops_base"] + usable // pol["hops_divisore"])
+        max_calls = max(0, pol["calls_base"] + usable // pol["calls_divisore"])
+        windows_per_target = max(0, usable // pol["windows_divisore"])
+        # Budget finestra in TOKEN (politica) x cpt misurato/dichiarato.
+        window_max_tokens = max(0, usable // pol["window_token_divisore"])
+        window_max_chars = (int(window_max_tokens * cpt_raw)
+                            if cpt_raw is not None else None)
+        fattibile = usable > 0 and answer_tokens > 0 and (leaf_tokens or 0) > 0
+        motivo = ""
+        if not fattibile:
+            motivo = ("spazio reale insufficiente: raw=%d - reserve=%d = usable=%d; "
+                      "answer_tokens=%s, leaf_tokens=%s" % (int(raw), reserve, usable, answer_tokens, leaf_tokens))
+
+    def _d(valore, formula, ingressi, provenienza, stato="ok", **extra):
+        d = {"valore": valore, "formula": formula, "ingressi": ingressi,
+             "provenienza": provenienza, "stato": stato}
+        d.update(extra)
+        return d
+
+    stato_finestra = "ok" if fattibile else ("sconosciuto" if raw is None else "non fattibile")
+    raw_prov = "misurato" if source == "cognitive" else ("dichiarato (n_ctx * ctx_margin %s)" % frazione_ctx if source == "n_ctx" else "assente")
+    reserve_ingressi = {
+        "furniture_tokens": furn,
+        "overhead_per_messaggio": {"valore": overhead, "provenienza": ovh_src},
+        "numero_messaggi": {"valore": n_msg, "provenienza": "dichiarato dal percorso" if n_msg is not None else "assente (percorso non dichiarato)"},
+        "componente_messaggi": msg_part,
+    }
+    derivato = {
+        "raw_window": _d(raw, "working_budget(reserve=0) se cognitivo/n_ctx noto; int(n_ctx * ctx_margin %s) con BOCCONCINI_NO_COGNITIVE; altrimenti assente" % frazione_ctx,
+                         {"n_ctx": n_ctx, "cognitive_limit": cog, "source": source}, raw_prov, stato_finestra),
+        "reserve": _d(reserve, "furniture_tokens(client, strumenti) + int(overhead * numero_messaggi)",
+                      reserve_ingressi, "dichiarato (calcolato)",
+                      "parziale" if reserve_parziale else "ok",
+                      componenti_mancanti=[k for k, v in (("overhead", overhead), ("numero_messaggi", n_msg)) if v is None]),
+        "usable_budget": _d(usable, "raw_window - reserve", {"raw_window": raw, "reserve": reserve},
+                            "dichiarato (calcolato)", stato_finestra),
+        "index_budget": _d(index_budget, "usable_budget // index_divisore (politica dichiarata, configurabile)", {"usable_budget": usable, "index_divisore": pol["index_divisore"], "politica_sorgente": pol_src}, "politica", stato_finestra),
+        "max_facts_per_summary": _d(max_facts, "max(0, index_budget // token_per_fatto); token_per_fatto = politica dichiarata configurabile, nessuna misura per-fatto disponibile",
+                                    {"index_budget": index_budget, "token_per_fatto": pol["token_per_fatto"], "politica_sorgente": pol_src}, "politica",
+                                    "non fattibile per fatti" if max_facts == 0 else stato_finestra,
+                                    degradazione="prepara_albero_ricco/prepare_matrioska_tree: blocco fatti saltato, i fatti restano nel testo del ramo su disco" if max_facts == 0 else None),
+        "row_cost": _d(row_cost, "row_base + row_per_fatto * max_facts_per_summary (politica dichiarata configurabile)", {"max_facts_per_summary": max_facts, "row_base": pol["row_base"], "row_per_fatto": pol["row_per_fatto"], "politica_sorgente": pol_src}, "politica", stato_finestra),
+        "max_children": _d(max_children, "max(0, index_budget // row_cost)", {"index_budget": index_budget, "row_cost": row_cost}, "politica",
+                           "non fattibile per figli" if max_children == 0 else stato_finestra,
+                           degradazione="prepara_albero_ricco/prepare_matrioska_tree: TreeError dichiarato (servono >=2 figli per contenitore per ridurre i livelli); router: un nodo per gruppo (force_model)" if max_children is not None and max_children < 2 else None),
+        "answer_tokens": _d(answer_tokens, "usable_budget // answer_divisore (politica dichiarata, configurabile)", {"usable_budget": usable, "answer_divisore": pol["answer_divisore"], "politica_sorgente": pol_src}, "politica", stato_finestra),
+        "leaf_coeff": _d(leaf_coeff, "(usable - answer - usable//10) / usable; niente clamp 0.10..0.85, niente pavimento 64, None se usable 0",
+                         {"usable_budget": usable, "answer_tokens": answer_tokens,
+                          "margine": usable // pol["margine_divisore"] if usable else None,
+                          "margine_divisore": pol["margine_divisore"], "politica_sorgente": pol_src}, "politica", stato_finestra),
+        "leaf_max_tokens": _d(leaf_tokens, "int(usable_budget * leaf_coeff)", {"usable_budget": usable, "leaf_coeff": leaf_coeff}, "politica", stato_finestra),
+        "leaf_max_chars": _d(leaf_chars, "int(leaf_max_tokens * cpt misurato/dichiarato); None senza cpt valido", {"leaf_max_tokens": leaf_tokens, "chars_per_token": cpt_raw, "cpt_sorgente": cpt_src}, "dichiarato (calcolato)" if cpt_raw is not None else "assente",
+                             stato_finestra if cpt_raw is not None else "non fattibile per foglia in caratteri: cpt assente/scartato"),
+        "max_hops": _d(max_hops, "max(0, hops_base + usable_budget // hops_divisore) - politica configurabile in attesa della curva calibra_navigazione",
+                       {"usable_budget": usable, "hops_base": pol["hops_base"], "hops_divisore": pol["hops_divisore"], "politica_sorgente": pol_src}, "politica", stato_finestra),
+        "max_calls": _d(max_calls, "max(0, calls_base + usable_budget // calls_divisore) - politica configurabile in attesa della curva calibra_navigazione",
+                        {"usable_budget": usable, "calls_base": pol["calls_base"], "calls_divisore": pol["calls_divisore"], "politica_sorgente": pol_src}, "politica", stato_finestra),
+        "windows_per_target": _d(windows_per_target, "max(0, usable_budget // windows_divisore) - politica dichiarata configurabile",
+                                 {"usable_budget": usable, "windows_divisore": pol["windows_divisore"], "politica_sorgente": pol_src}, "politica",
+                                 "non fattibile per retrieval" if windows_per_target == 0 else stato_finestra,
+                                 degradazione="ask_stepwise: non fattibile dichiarato (nessuna finestra presentabile)" if windows_per_target == 0 else None),
+        "window_max_chars": _d(window_max_chars, "int(window_token * cpt misurato/dichiarato); window_token = usable_budget // window_token_divisore (politica configurabile); None senza cpt valido, mai usable*2",
+                               {"usable_budget": usable, "window_token": window_max_tokens,
+                                "window_token_divisore": pol["window_token_divisore"],
+                                "chars_per_token": cpt_raw, "cpt_sorgente": cpt_src,
+                                "politica_sorgente": pol_src},
+                               "politica (budget token) + cpt " + cpt_src if cpt_raw is not None else "assente (cpt)",
+                               stato_finestra if cpt_raw is not None else "non fattibile per finestra: cpt assente/scartato",
+                               degradazione=None if cpt_raw is not None else "ask_stepwise: non fattibile dichiarato senza window esplicito; calibrare cpt o passare chars_per_token/window"),
+        "chars_per_token": _d(cpt, "misura hw grezza (nessun clamp superiore 3.2); validazione fisica finito > 0, bool mai misura; default dichiarato 3.2 solo per stima token se assente/scartata (window/leaf chars None)",
+                              {"cpt_misurato": cpt_raw, "parametro": chars_per_token}, cpt_prov,
+                              "ok" if cpt_raw is not None else "default dichiarato", scarto=cpt_scarto or None),
+    }
+    grezzo = {
+        "raw_window": {"valore": raw, "sorgente": raw_prov, "timestamp": (pg.get("finestra_cognitiva") or {}).get("timestamp")},
+        "n_ctx": {"valore": n_ctx or None, "sorgente": "misurato" if n_ctx else "assente", "timestamp": None},
+        "cognitive_limit": {"valore": cog, "sorgente": "misurato" if cog else "assente", "timestamp": (pg.get("finestra_cognitiva") or {}).get("timestamp")},
+        "msg_overhead": {"valore": overhead, "sorgente": ovh_src, "timestamp": ovh_ts},
+        "cpt": {"valore": cpt_raw, "sorgente": cpt_src, "timestamp": ovh_ts},
+        "numero_messaggi": {"valore": n_msg, "sorgente": "dichiarato dal percorso" if n_msg is not None else "assente (percorso non dichiarato)", "timestamp": None},
+        "furniture_tokens": {"valore": furn, "sorgente": "dichiarato (calcolato: regole + strumenti, esatto se tokenizer)", "timestamp": None},
+    }
+    if pg:
+        grezzo["profilo_grezzo"] = pg
     return {
         "source": source, "n_ctx": n_ctx, "cognitive_limit": cog,
-        "raw_window": int(raw), "reserve": reserve, "usable_budget": usable,
-        "index_budget": index_budget, "max_children": int(max_children),
-        "max_facts_per_summary": int(max_facts), "leaf_max_tokens": int(leaf_tokens), "leaf_coeff": float(leaf_coeff),
-        "leaf_max_chars": leaf_chars, "answer_tokens": int(answer_tokens),
-        "max_hops": int(max_hops), "max_calls": int(max_calls),
+        "fattibile": bool(fattibile), "motivo": motivo,
+        "raw_window": raw, "reserve": reserve, "usable_budget": usable,
+        "index_budget": index_budget, "max_children": max_children,
+        "max_facts_per_summary": max_facts, "leaf_max_tokens": leaf_tokens, "leaf_coeff": leaf_coeff,
+        "leaf_max_chars": leaf_chars, "answer_tokens": answer_tokens,
+        "max_hops": max_hops, "max_calls": max_calls,
         "chars_per_token": float(cpt),
-        "windows_per_target": int(windows_per_target),
-        "window_max_chars": int(window_max_chars),
+        "windows_per_target": windows_per_target,
+        "window_max_chars": window_max_chars, "window_max_tokens": window_max_tokens,
+        "politica_profilo": dict(pol, sorgente=pol_src),
+        "row_cost": row_cost,
+        "grezzo": grezzo, "derivato": derivato,
     }
 
 
@@ -2327,14 +3554,46 @@ def prepare_matrioska_tree(document, session, tree=None, client=None,
     if tree is None:
         tree = DocTree()
     profile = matrioska_profile(client) if client is not None else {}
-    if max_children is None: max_children = profile.get("max_children", 8)
-    if leaf_max_chars is None: leaf_max_chars = profile.get("leaf_max_chars", 1500)
-    if leaf_max_tokens is None: leaf_max_tokens = profile.get("leaf_max_tokens", 500)
-    if max_facts_per_summary is None: max_facts_per_summary = profile.get("max_facts_per_summary", 6)
-    max_children = max(2, int(max_children))
+    if client is not None and not profile.get("fattibile", True):
+        raise TreeError("albero non fattibile: %s" % (profile.get("motivo") or "profilo sconosciuto"))
+    # Nessun fallback numerico silenzioso (niente 8/1500/500/6): ogni valore
+    # viene dal chiamante (politica dichiarata) o dal profilo misurato.
+    # Client assente + parametri espliciti completi: funziona come prima.
+    # Un solo valore mancante: TreeError che elenca TUTTI i mancanti.
+    campi = {"max_children": max_children, "leaf_max_chars": leaf_max_chars,
+             "leaf_max_tokens": leaf_max_tokens, "max_facts_per_summary": max_facts_per_summary}
+    for nome in campi:
+        if campi[nome] is None:
+            campi[nome] = profile.get(nome)
+    mancanti = [nome for nome, val in campi.items() if val is None]
+    if mancanti:
+        raise TreeError("albero non fattibile: campi mancanti: %s (client %s). "
+                        "Passarli espliciti come parametri oppure usare un client "
+                        "calibrato il cui profilo li fornisca."
+                        % (", ".join(mancanti),
+                           "assente" if client is None else "con campo profilo None"))
+    max_children = int(campi["max_children"])
+    leaf_max_chars = int(campi["leaf_max_chars"])
+    leaf_max_tokens = int(campi["leaf_max_tokens"])
+    max_facts_per_summary = int(campi["max_facts_per_summary"])
+    # Minimo 2 figli: invariante strutturale dichiarato, non tetto numerico:
+    # un contenitore con 1 figlio non riduce i livelli dell'albero.
+    if max_children < 2:
+        raise TreeError("albero non fattibile: max_children=%s (index_budget=%s, row_cost=%s): "
+                        "un contenitore deve ospitare >=2 figli per ridurre i livelli. %s"
+                        % (max_children, profile.get("index_budget"), profile.get("row_cost"),
+                           profile.get("motivo") or "l'indice non ospita abbastanza figli"))
+    if leaf_max_chars < 1 or leaf_max_tokens < 1:
+        raise TreeError("albero non fattibile: leaf_max_chars=%s, leaf_max_tokens=%s. %s"
+                        % (leaf_max_chars, leaf_max_tokens,
+                           profile.get("motivo") or "spazio reale insufficiente per una foglia"))
+    # min_chars: derivato dichiarato dal tetto foglia (1/8, stessa politica dei
+    # percorsi in client.py); pavimento 1 = minimo strutturale di iter_chunks.
+    # overlap=0: scelta strutturale dichiarata, le foglie coprono il documento
+    # senza duplicare testo.
     chunks = split_text(document, name="document.txt", kind="text",
                         max_chars=leaf_max_chars, max_tokens=leaf_max_tokens,
-                        min_chars=300, overlap=0)
+                        min_chars=max(1, leaf_max_chars // 8), overlap=0)
     all_facts = trova_fatti(document)
     fact_counts = {}
     for f in all_facts:
@@ -2349,7 +3608,7 @@ def prepare_matrioska_tree(document, session, tree=None, client=None,
         chunk_facts = ["%s:%s" % (f['tipo'], f['valore']) for f in all_facts if ch.start <= f['pos'] < ch.end]
         chunk_facts.sort(key=lambda v: signal_rank.get(v.split(":", 1)[0], 99))
         summary = meta["summary"]
-        if chunk_facts:
+        if chunk_facts and int(max_facts_per_summary) > 0:
             visible = chunk_facts[:max_facts_per_summary]
             block = "KEY -> " + ", ".join(visible)
             resto = len(chunk_facts) - len(visible)
@@ -2381,7 +3640,7 @@ def prepare_matrioska_tree(document, session, tree=None, client=None,
             unique_facts = list(fact_counter.keys())
             unique_facts.sort(key=lambda v: signal_rank.get(v.split(":", 1)[0], 99))
             container_summary = ""
-            if unique_facts:
+            if unique_facts and int(max_facts_per_summary) > 0:
                 visible = unique_facts[:max_facts_per_summary]
                 visible_with_counts = [f"{v} ({fact_counter[v]}x)" if fact_counter[v] > 1 else v for v in visible]
                 block = "KEY -> " + ", ".join(visible_with_counts)
@@ -2397,8 +3656,10 @@ def prepare_matrioska_tree(document, session, tree=None, client=None,
 
 
 def _read_cap(client, msgs, tt, budget, answer, pages, cpt):
+    # Cap reale in caratteri: puo' essere <= 0, il consumatore dichiara
+    # la lettura rimandata invece di ricevere un pavimento inventato.
     room = int(budget) - _client_prompt_tokens(client, msgs, tt, cpt) - max(0, int(answer))
-    return max(1, int(room / max(1, int(pages)) * float(cpt)))
+    return int(room / max(1, int(pages)) * float(cpt))
 
 
 def _tools_tokens(client, tools):

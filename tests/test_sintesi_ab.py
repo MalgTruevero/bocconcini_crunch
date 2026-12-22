@@ -32,7 +32,15 @@ ok("B1 parafrasi rifiutata", _grounded_value("il codice segreto", wins) == "",
 ok("B1 valore non presente rifiutato", _grounded_value("ZETA-9", wins) == "")
 
 # ---------------- B2: finestra tardiva non persa ----------------
-class FintoEstrai:
+
+class ProfiloFinto:
+    """Profilo dichiarato del fake: 5.0.5 non inventa budget senza misura."""
+    def _info(self): return {"n_ctx": 4096}
+    def _hw(self): return {"msg_overhead": 8.0, "cpt": 3.2}
+    def _cog_stored(self): return 2048
+    def working_budget(self, reserve=0): return 2048 - reserve
+
+class FintoEstrai(ProfiloFinto):
     """Restituisce la prima riga con un codice XXX-NNNN che trova negli excerpt."""
     def __init__(self):
         self.calls = 0
@@ -62,7 +70,7 @@ ok("B2 valore tardivo trovato", "TARD-1234" in res["text"], res["text"][:200])
 ok("B2 finestre in piu' batch se serve", f.calls >= 1, f"calls={f.calls}")
 
 # ---------------- A: sintesi che deraglia ----------------
-class FintoDeraglia:
+class FintoDeraglia(ProfiloFinto):
     """Estrazione ok, ma la sintesi (ultima chiamata) deraglia in inglese generico."""
     def __init__(self, mode):
         self.mode = mode

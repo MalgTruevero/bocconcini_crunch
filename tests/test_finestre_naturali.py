@@ -6,6 +6,7 @@ import os
 import sys
 
 sys.path.insert(0, os.getcwd())
+from bocconcini import __version__
 from bocconcini.memory import _find_windows
 
 WINDOW, RC, PER_TARGET = 2000, 6000, 12
@@ -33,7 +34,7 @@ for path in ("bocconcini/client.py", "bocconcini/memory.py", "bocconcini/rami.py
         parts.append("# FILE: %s\n%s" % (path, f.read()))
 doc = "\n\n".join(parts)
 
-check("versione naturale", doc, "versione della libreria", "5.0.2")
+check("versione naturale", doc, "versione della libreria", __version__)
 check("porta naturale", doc, "porta di default del server locale", "8082")
 check("costante naturale", doc, "valore di DEFAULT_MAX_TOTAL_TOKENS", "32768")
 wins = windows(doc, "indirizzo email del manutentore")
