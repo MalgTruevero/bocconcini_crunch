@@ -191,7 +191,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "5.0.6"
+__version__ = "5.0.7"
 __all__ = [
     "Chunk", "ChatReply", "ModelError", "TokenCounter", "TokenCounterLike",
     "estimate_tokens", "estimate_tokens_dettagliato", "detect_kind", "detect_kind_dettagliato", "iter_chunks", "split_text", "split_thinking", "strip_thinking",

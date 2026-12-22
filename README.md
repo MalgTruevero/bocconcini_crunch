@@ -144,6 +144,17 @@ provenance, and configurable — never disguised as measurements. When a
 needed measurement is missing, bocconcini says so (declared infeasible or
 declared fallback) instead of inventing a budget.
 
+**Where the adaptive limits live:** there is no separate `limits.py`
+module to import — by design. The adaptive-limits logic is integrated
+in the modules that use it: `finestra_utilizzabile()` and `plan_budget()`
+in `bocconcini/client.py` (also exported as `bocconcini.finestra_utilizzabile`
+and `bocconcini.plan_budget`), `matrioska_profile()` in
+`bocconcini/memory.py` (exported as `bocconcini.matrioska_profile`), and
+the RAM snapshot / granted-quota readers in `bocconcini/ram_guard.py`
+(`bocconcini.read_memory_snapshot`, `bocconcini.ram_guard.read_granted_memory`).
+If you download bocconcini looking for a `limits.py` file, you will not
+find one, and nothing is missing: the limits are already inside.
+
 ## Talking to a model — one way in, one way out
 
 bocconcini has **one entry point** and **one exit point**. Learn these two
@@ -303,13 +314,21 @@ Italian edition: [README.it.md](README.it.md).
 
 - **r4mp** — tester report on very different hardware (124 GB host, Qwen 35B via llama.cpp, verified cognitive window of at least 45,104 tokens), found two bogus cached calibration windows caused by transport errors and a silent fit-guard skip, and contributed the fix with fake-server tests (PR #3).
 
+## What changed in 5.0.7
+
+- Removed the separate `bocconcini/limits.py` module added in 5.0.6.
+  It was only a re-export facade — extra weight. The adaptive limits
+  were, and remain, integrated in `client.py` / `memory.py` /
+  `ram_guard.py`; see "Where the adaptive limits live" above for the
+  public APIs. `import bocconcini.limits` failing is expected and
+  correct: there is no such module, and nothing is missing.
+- Module and package version aligned at 5.0.7.
+
 ## What changed in 5.0.6
 
-- `bocconcini.limits` now exists and ships in the PyPI package: one
-  public place for the adaptive hardware limits (derivation functions
-  plus declared policy constants). Before 5.0.6 the logic lived inside
-  `client.py`/`memory.py`/`ram_guard.py` and `import bocconcini.limits`
-  failed.
+- Briefly added a `bocconcini.limits` re-export module; removed again
+  in 5.0.7 (see above). The adaptive-limits logic itself never moved:
+  it lives inside `client.py`/`memory.py`/`ram_guard.py`.
 - Module and package version aligned at 5.0.6.
 
 ## What changed in 5.0.5

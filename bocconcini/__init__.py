@@ -41,7 +41,7 @@ __all__ = [
     "snapshot_ram_grezzo", "decide_execution_plan", "assess_psi_pressure",
 ]
 
-from . import client, docs, limits
+from . import client, docs
 from .client import *
 from .client import __version__
-__all__ = sorted(set(__all__) | set(client.__all__) | {"docs", "limits", "__version__"})
+__all__ = sorted(set(__all__) | set(client.__all__) | {"docs", "__version__"})

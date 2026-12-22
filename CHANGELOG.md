@@ -1,3 +1,15 @@
+## 5.0.7
+
+- Removed `bocconcini/limits.py`, the re-export facade added in 5.0.6:
+  it was extra weight with no logic of its own. The adaptive hardware
+  limits are integrated in the existing modules, as before 5.0.6 —
+  `finestra_utilizzabile` / `plan_budget` in `client.py`,
+  `matrioska_profile` in `memory.py`, RAM snapshot / granted-quota
+  readers in `ram_guard.py` — and exported from the `bocconcini`
+  package. There is no separate `limits.py` to download or import;
+  `import bocconcini.limits` failing is expected, nothing is missing.
+- Module and package version aligned at 5.0.7.
+
 ## 5.0.6
 
 - Added `bocconcini.limits`: the public module for adaptive hardware
