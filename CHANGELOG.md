@@ -1,3 +1,14 @@
+## 5.0.6
+
+- Added `bocconcini.limits`: the public module for adaptive hardware
+  limits. It re-exports the derivation functions (`finestra_utilizzabile`,
+  `plan_budget`, `matrioska_profile`, RAM snapshot/granted-memory readers)
+  and the declared policy constants, so the adaptive-limits machinery is
+  importable the same way from GitHub and from the PyPI wheel/sdist.
+  Previously `import bocconcini.limits` failed: the logic existed inside
+  `client.py`/`memory.py`/`ram_guard.py` but no `limits.py` was shipped.
+- Module and package version aligned at 5.0.6.
+
 ## 5.0.5
 
 ### Changed

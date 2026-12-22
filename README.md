@@ -303,6 +303,15 @@ Italian edition: [README.it.md](README.it.md).
 
 - **r4mp** — tester report on very different hardware (124 GB host, Qwen 35B via llama.cpp, verified cognitive window of at least 45,104 tokens), found two bogus cached calibration windows caused by transport errors and a silent fit-guard skip, and contributed the fix with fake-server tests (PR #3).
 
+## What changed in 5.0.6
+
+- `bocconcini.limits` now exists and ships in the PyPI package: one
+  public place for the adaptive hardware limits (derivation functions
+  plus declared policy constants). Before 5.0.6 the logic lived inside
+  `client.py`/`memory.py`/`ram_guard.py` and `import bocconcini.limits`
+  failed.
+- Module and package version aligned at 5.0.6.
+
 ## What changed in 5.0.5
 
 An audit pass on the honesty guarantees, fixed one point at a time on the
