@@ -23,14 +23,17 @@ Funzionalita principali:
   picchi reali (un valore fuori dalle soglie di sospetto e' dichiarato
   sospetto, non tagliato).
 - Salvataggio atomico del checkpoint dopo ogni pezzo completato.
-- Ripresa idempotente dopo interruzione senza duplicare l'esecuzione dei pezzi.
+- Ripresa dopo interruzione con intento write-ahead: un pezzo avviato ma non
+  completato (effetto esterno ambiguo) non viene mai rieseguito in silenzio.
+  Di default stop dichiarato (CheckpointError); con on_pending si riconcilia,
+  con worker_idempotent=True si ripete il worker con la stessa idempotency_key.
 - Unione deterministica e priva di duplicati dei riferimenti prodotti dai pezzi.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 import errno
@@ -661,6 +664,7 @@ class WorkPart:
     payload_sha256: str
     prompt_tokens: int
     output_tokens: int
+    idempotency_key: str = ""
 
 
 @dataclass(frozen=True)
@@ -1730,22 +1734,127 @@ def build_work_parts(
     return parts
 
 
-def compute_job_id(parts: Sequence[WorkPart], namespace: str = "ram_guard") -> str:
-    """Calcola un job_id deterministico dal manifest dei pezzi.
+def _identity_value(value: Any) -> Any:
+    """Valore canonico JSON per l'identita del lavoro, senza tetti fissi.
 
-    Formato id congelato (idempotenza, punto 07y): prime HASH_JOB_ID_HEX (24)
-    cifre hex dell'SHA-256 del manifest = 96 bit. Collisioni possibili ma
-    dichiarate (formato storico, non tetto risorsa): i job_id/checkpoint
-    esistenti restano validi e confrontabili.
+    Primitivi e contenitori sono conservati interi; oggetti non
+    serializzabili sono dichiarati per tipo (mai repr con indirizzo, che
+    cambierebbe a ogni processo e romperebbe la ripresa legittima).
+    """
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Mapping):
+        return {str(k): _identity_value(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_identity_value(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted((_identity_value(v) for v in value), key=lambda v: _canonical_json(v))
+    return {"type": f"{type(value).__module__}.{type(value).__qualname__}"}
+
+
+def _code_identity(code: Any) -> dict[str, Any] | None:
+    if code is None:
+        return None
+    consts = [c for c in getattr(code, "co_consts", ()) if not hasattr(c, "co_code")]
+    return {
+        "code_sha256": hashlib.sha256(getattr(code, "co_code", b"")).hexdigest(),
+        "names": list(getattr(code, "co_names", ())),
+        "varnames": list(getattr(code, "co_varnames", ())),
+        "freevars": list(getattr(code, "co_freevars", ())),
+        "consts": _identity_value(consts),
+    }
+
+
+def _worker_identity(worker: Any, worker_id: Any = None) -> dict[str, Any]:
+    """Identita modulare del worker: dichiarata + strutturale.
+
+    Il chiamante puo dichiarare worker_id (es. "modello-x:v2") quando il
+    worker e un involucro generico verso un modello esterno: cio che sta
+    fuori dal processo non e visibile da qui e va dichiarato, non inventato.
+    In ogni caso si aggiungono versione esposta (worker_version / version /
+    __version__), modulo/qualname, hash del codice, closure, default, stato
+    dell'oggetto bound o callable, e argomenti di functools.partial.
+    """
+    identity: dict[str, Any] = {}
+    if worker_id is not None:
+        identity["declared"] = _identity_value(worker_id)
+    for attr in ("worker_version", "version", "__version__"):
+        version = getattr(worker, attr, None)
+        if isinstance(version, (str, int, float)):
+            identity["version"] = version
+            break
+    func = getattr(worker, "func", None)  # functools.partial
+    if func is not None and hasattr(worker, "args"):
+        identity["partial"] = {
+            "func": _worker_identity(func),
+            "args": _identity_value(list(worker.args)),
+            "keywords": _identity_value(dict(worker.keywords or {})),
+        }
+        return identity
+    target = worker
+    bound_self = getattr(worker, "__self__", None)
+    if bound_self is not None:
+        identity["bound_self"] = {
+            "type": f"{type(bound_self).__module__}.{type(bound_self).__qualname__}",
+            "state": _identity_value(vars(bound_self)) if hasattr(bound_self, "__dict__") else {},
+        }
+        target = getattr(worker, "__func__", worker)
+    if not hasattr(target, "__code__") and callable(target):
+        identity["callable"] = {
+            "type": f"{type(target).__module__}.{type(target).__qualname__}",
+            "state": _identity_value(vars(target)) if hasattr(target, "__dict__") else {},
+        }
+        target = type(target).__call__
+    identity["module"] = getattr(target, "__module__", None)
+    identity["qualname"] = getattr(target, "__qualname__", type(target).__qualname__)
+    identity["code"] = _code_identity(getattr(target, "__code__", None))
+    closure = getattr(target, "__closure__", None)
+    if closure:
+        freevars = getattr(getattr(target, "__code__", None), "co_freevars", ())
+        identity["closure"] = {
+            str(name): _identity_value(cell.cell_contents)
+            for name, cell in zip(freevars, closure)
+        }
+    if getattr(target, "__defaults__", None):
+        identity["defaults"] = _identity_value(list(target.__defaults__))
+    if getattr(target, "__kwdefaults__", None):
+        identity["kwdefaults"] = _identity_value(dict(target.__kwdefaults__))
+    return identity
+
+
+def compute_job_id(
+    parts: Sequence[WorkPart],
+    namespace: str = "ram_guard",
+    *,
+    worker_identity: Any = None,
+    execution_params: Any = None,
+    output_tokens: int | None = None,
+) -> str:
+    """Calcola un job_id deterministico dal manifest completo del lavoro.
+
+    Il manifest (v2) lega i pezzi (payload, prompt_tokens, output_tokens per
+    pezzo) all'identita del worker e ai parametri di esecuzione non contenuti
+    nel pezzo (output_tokens totale, parametri dichiarati dal chiamante):
+    cambiare worker, sua versione, closure o parametri cambia il job_id, cosi
+    un checkpoint precedente non viene mai riusato in silenzio per un lavoro
+    diverso (incompatibilita dichiarata dal chiamante). Formato id: prime
+    HASH_JOB_ID_HEX (24) cifre hex dell'SHA-256 = 96 bit, collisioni
+    possibili ma dichiarate, non tetto risorsa.
     """
     manifest = {
+        "identity_version": 2,
         "namespace": namespace,
         "total_parts": len(parts),
+        "worker_identity": _identity_value(worker_identity),
+        "execution_params": _identity_value(execution_params),
+        "output_tokens": output_tokens,
         "parts": [
             {
                 "index": part.index,
                 "part_id": part.part_id,
                 "payload_sha256": part.payload_sha256,
+                "prompt_tokens": part.prompt_tokens,
+                "output_tokens": part.output_tokens,
             }
             for part in parts
         ],
@@ -1839,6 +1948,10 @@ def load_checkpoint(path: str | os.PathLike[str]) -> dict[str, Any] | None:
     completed = data.get("completed_parts")
     if not isinstance(completed, dict):
         raise CheckpointError(f"Campo completed_parts mancante o non valido ({target})")
+    # Checkpoint vecchi senza pending_parts restano validi (trattati come {}).
+    pending = data.get("pending_parts")
+    if pending is not None and not isinstance(pending, dict):
+        raise CheckpointError(f"Campo pending_parts non valido ({target})")
     return data
 
 
@@ -2074,6 +2187,57 @@ class RemLock:
         self.release()
 
 
+def _part_idempotency_key(job_id: str, part: WorkPart) -> str:
+    """Chiave deterministica di idempotenza: job_id + part_id + hash payload.
+
+    Stesso lavoro (stesso job_id) e stesso pezzo -> stessa chiave tra run
+    interrotte e riprese, cosi un worker che deduplica per chiave non applica
+    due volte lo stesso effetto esterno. Hash intero, nessun tetto nuovo.
+    """
+    return _sha256_text(f"{job_id}:{part.part_id}:{part.payload_sha256}")
+
+
+def _pending_entry(part: WorkPart) -> dict[str, Any]:
+    """Intento write-ahead da persistere PRIMA di chiamare il worker."""
+    return {
+        "index": part.index,
+        "part_id": part.part_id,
+        "payload_sha256": part.payload_sha256,
+        "idempotency_key": part.idempotency_key,
+        "started_at": _utc_now_iso(),
+    }
+
+
+def _validate_pending_parts(
+    existing_cp: Mapping[str, Any],
+    parts_by_id: Mapping[str, WorkPart],
+    cp_path: Path,
+) -> dict[str, dict[str, Any]]:
+    """Valida gli intenti pending alla ripresa come i pezzi completati.
+
+    Checkpoint senza pending_parts -> {}. Ogni voce deve riferire un pezzo
+    noto, con hash payload e idempotency_key corrispondenti al lavoro corrente.
+    """
+    raw = existing_cp.get("pending_parts")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise CheckpointError(f"Campo pending_parts non valido ({cp_path})")
+    pending: dict[str, dict[str, Any]] = {}
+    for part_id, entry in raw.items():
+        if part_id not in parts_by_id:
+            raise CheckpointError(f"Pezzo sconosciuto nel checkpoint (pending): {part_id}")
+        if not isinstance(entry, dict):
+            raise CheckpointError(f"Voce pending non valida per pezzo {part_id}")
+        part = parts_by_id[part_id]
+        if entry.get("payload_sha256") != part.payload_sha256:
+            raise CheckpointError(f"Hash payload non corrispondente per pezzo pending {part_id}")
+        if entry.get("idempotency_key") != part.idempotency_key:
+            raise CheckpointError(f"idempotency_key non corrispondente per pezzo pending {part_id}")
+        pending[part_id] = dict(entry)
+    return pending
+
+
 def _run_with_checkpoint_locked(
     text_or_items: str | Sequence[Any],
     worker: Callable[[WorkPart], PartOutcome | Any],
@@ -2090,6 +2254,10 @@ def _run_with_checkpoint_locked(
     namespace: str,
     plan_override: ExecutionPlan | None,
     active_lock: RemLock | None,
+    worker_id: Any = None,
+    execution_params: Any = None,
+    worker_idempotent: bool = False,
+    on_pending: Callable[[WorkPart, Mapping[str, Any]], Any] | None = None,
 ) -> ExecutionResult:
     cfg = config or PlannerConfig()
     initial_model = model or LeafCostModel()
@@ -2194,7 +2362,19 @@ def _run_with_checkpoint_locked(
         chars_per_token=chars_per_token,
         config=cfg,
     )
-    job_id = compute_job_id(parts, namespace=namespace)
+    identity = _worker_identity(worker, worker_id)
+    exec_params = {
+        "output_tokens": output_tokens,
+        "chars_per_token": chars_per_token,
+        "declared": _identity_value(execution_params),
+    }
+    job_id = compute_job_id(
+        parts, namespace=namespace, worker_identity=identity,
+        execution_params=exec_params, output_tokens=output_tokens,
+    )
+    # Il worker riceve una copia del pezzo con la chiave di idempotenza; il
+    # job_id resta calcolato dal manifest (la chiave non entra nel manifest).
+    parts = [replace(p, idempotency_key=_part_idempotency_key(job_id, p)) for p in parts]
     if active_lock is not None:
         active_lock.update_metadata(job_id=job_id)
 
@@ -2213,24 +2393,74 @@ def _run_with_checkpoint_locked(
                 raise CheckpointError(f"Voce checkpoint non valida per pezzo {part_id}")
             if entry.get("payload_sha256") != parts_by_id[part_id].payload_sha256:
                 raise CheckpointError(f"Hash payload non corrispondente per pezzo {part_id}")
+        pending_parts = _validate_pending_parts(existing_cp, parts_by_id, cp_path)
     else:
         completed_parts = {}
+        pending_parts = {}
+
+    def _current_status() -> str:
+        if pending_parts:
+            return "in_progress"
+        return "completed" if len(completed_parts) == len(parts) else "in_progress"
+
+    def _persist() -> None:
+        save_checkpoint(
+            cp_path,
+            {
+                "job_id": job_id,
+                "status": _current_status(),
+                "plan_mode": plan.mode.value,
+                "psi_level": plan.psi_level,
+                "psi_budget_factor": plan.psi_budget_factor,
+                "total_parts": len(parts),
+                "completed_parts": completed_parts,
+                "pending_parts": pending_parts,
+                "worker_identity": identity,
+                "execution_params": exec_params,
+                "cost_model": active_model.to_dict(),
+            },
+        )
 
     executed_ids: list[str] = []
     skipped_ids: list[str] = []
 
     for part in parts:
-        existing_entry = completed_parts.get(part.part_id)
-        if existing_entry is not None:
+        if part.part_id in completed_parts:
             skipped_ids.append(part.part_id)
             continue
 
+        pending_entry = pending_parts.get(part.part_id)
         misura = None
-        if snapshot is None:
-            with misura_picco_rss(status_path=status_path) as misura:
+        outcome = None
+        run_worker = True
+        if pending_entry is not None:
+            # Pezzo avviato ma non completato: l'effetto esterno e' ambiguo.
+            # Mai riesecuzione silenziosa: on_pending ha precedenza, poi
+            # worker_idempotent, altrimenti stop dichiarato.
+            if on_pending is not None:
+                reconciled = on_pending(part, pending_entry)
+                if reconciled is not None:
+                    outcome = _coerce_outcome(reconciled)
+                    run_worker = False
+            elif not worker_idempotent:
+                raise CheckpointError(
+                    f"Pezzo {part.part_id} avviato ma non completato (pending): effetto "
+                    f"esterno ambiguo, idempotency_key={part.idempotency_key}. Ripresa "
+                    "rifiutata per non duplicare l'effetto: passare on_pending per "
+                    "riconciliare, oppure worker_idempotent=True se il worker deduplica "
+                    "per idempotency_key."
+                )
+
+        if run_worker:
+            # Write-ahead intent: persistito PRIMA del worker. Se questo
+            # salvataggio fallisce, il worker non parte (eccezione propagata).
+            pending_parts[part.part_id] = _pending_entry(part)
+            _persist()
+            if snapshot is None:
+                with misura_picco_rss(status_path=status_path) as misura:
+                    outcome = _coerce_outcome(worker(part))
+            else:
                 outcome = _coerce_outcome(worker(part))
-        else:
-            outcome = _coerce_outcome(worker(part))
 
         observed_peak = outcome.observed_peak_bytes
         rss_peak = misura.to_dict() if misura is not None else None
@@ -2246,47 +2476,26 @@ def _run_with_checkpoint_locked(
                 observed_peak_bytes=observed_peak,
             )
 
+        # Successo (worker o riconciliazione): completed + rimozione del pending
+        # nello STESSO salvataggio atomico.
         completed_parts[part.part_id] = {
             "index": part.index,
             "part_id": part.part_id,
             "payload_sha256": part.payload_sha256,
+            "idempotency_key": part.idempotency_key,
             "result": _canonicalize_value(outcome.result),
             "references": [_canonicalize_value(r) for r in outcome.references],
             "observed_peak_bytes": observed_peak,
             "rss_peak": rss_peak,
             "completed_at": _utc_now_iso(),
         }
+        pending_parts.pop(part.part_id, None)
         executed_ids.append(part.part_id)
-
-        save_checkpoint(
-            cp_path,
-            {
-                "job_id": job_id,
-                "status": "completed" if len(completed_parts) == len(parts) else "in_progress",
-                "plan_mode": plan.mode.value,
-                "psi_level": plan.psi_level,
-                "psi_budget_factor": plan.psi_budget_factor,
-                "total_parts": len(parts),
-                "completed_parts": completed_parts,
-                "cost_model": active_model.to_dict(),
-            },
-        )
+        _persist()
 
     # Garantisce la persistenza dello stato finale anche se tutti i pezzi erano gia in checkpoint.
     if not cp_path.exists():
-        save_checkpoint(
-            cp_path,
-            {
-                "job_id": job_id,
-                "status": "completed",
-                "plan_mode": plan.mode.value,
-                "psi_level": plan.psi_level,
-                "psi_budget_factor": plan.psi_budget_factor,
-                "total_parts": len(parts),
-                "completed_parts": completed_parts,
-                "cost_model": active_model.to_dict(),
-            },
-        )
+        _persist()
 
     ordered_results = tuple(completed_parts[p.part_id]["result"] for p in parts)
     refs_by_part = {p.part_id: completed_parts[p.part_id]["references"] for p in parts}
@@ -2324,6 +2533,10 @@ def run_with_checkpoint(
     use_lock: bool = True,
     lock_timeout_seconds: float = LOCK_TIMEOUT_DEFAULT_SECONDS,
     lock_poll_interval_seconds: float = DEFAULT_LOCK_POLL_INTERVAL_SECONDS,
+    worker_id: Any = None,
+    execution_params: Any = None,
+    worker_idempotent: bool = False,
+    on_pending: Callable[[WorkPart, Mapping[str, Any]], Any] | None = None,
 ) -> ExecutionResult:
     """Pianifica (RAM+PSI), acquisisce lock REM esclusivo, esegue con checkpoint atomico e unisce.
 
@@ -2333,7 +2546,27 @@ def run_with_checkpoint(
 
     In caso di interruzione (eccezione o terminazione forzata del processo), tutti i
     pezzi gia completati restano salvati atomicamente e il kernel rilascia il lock.
-    Una chiamata successiva riprende dal primo pezzo mancante senza duplicare esecuzioni.
+    Una chiamata successiva riprende dal primo pezzo mancante.
+
+    Exactly-once degli effetti esterni: prima di chiamare il worker per un pezzo
+    viene persistito un intento write-ahead (pending_parts) con la sua
+    idempotency_key (deterministica da job_id + part_id + hash payload). Se il
+    processo muore dopo l'effetto ma prima del salvataggio del completato, alla
+    ripresa quel pezzo risulta "avviato ma non completato" e NON viene mai
+    rieseguito in silenzio. Il chiamante sceglie la politica:
+      - default (worker_idempotent=False, on_pending=None): CheckpointError che
+        dichiara il pezzo ambiguo e la sua idempotency_key; il worker non parte.
+      - on_pending(part, pending_entry): riconciliazione. Se restituisce un esito
+        non-None questo viene adottato come risultato del pezzo (worker NON
+        chiamato); se restituisce None dichiara che l'effetto NON e' stato
+        applicato e il worker viene eseguito con la STESSA idempotency_key.
+      - worker_idempotent=True: il chiamante dichiara che il worker deduplica per
+        idempotency_key; il worker viene ripetuto con la STESSA chiave.
+    on_pending ha precedenza se entrambi sono forniti. Il worker riceve una copia
+    del pezzo con idempotency_key valorizzata. Se il worker solleva eccezione,
+    l'intento pending resta persistito (effetto ignoto) e l'eccezione si propaga.
+    L'exactly-once reale richiede quindi dedupe del worker per idempotency_key o
+    riconciliazione on_pending; in mancanza, stop dichiarato, mai duplicato silenzioso.
 
     Politica lock dichiarata (punto 07y, non misura): poll
     DEFAULT_LOCK_POLL_INTERVAL_SECONDS (0.05 s); lock_timeout_seconds default
@@ -2359,6 +2592,10 @@ def run_with_checkpoint(
             namespace=namespace,
             plan_override=plan_override,
             active_lock=None,
+            worker_id=worker_id,
+            execution_params=execution_params,
+            worker_idempotent=worker_idempotent,
+            on_pending=on_pending,
         )
 
     effective_lock_path = Path(lock_path) if lock_path is not None else Path(f"{cp_path}.lock")
@@ -2383,4 +2620,8 @@ def run_with_checkpoint(
             namespace=namespace,
             plan_override=plan_override,
             active_lock=lock,
+            worker_id=worker_id,
+            execution_params=execution_params,
+            worker_idempotent=worker_idempotent,
+            on_pending=on_pending,
         )

@@ -5,6 +5,7 @@
         python3 -m bocconcini --split file.txt --max-chars N --max-tokens N
                                              -> stampa i chunk, senza server (tetti espliciti, nessun default inventato)
         python3 -m bocconcini --check            -> dice se il server e' vivo
+        python3 -m bocconcini --update           -> aggiorna bocconcini via pip (azione esplicita dell'utente)
     """
 import sys
 
@@ -14,7 +15,14 @@ def main(argv=None) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__.strip())
         return 0
-    from .client import ask, check_server_status, split_text, DEFAULT_BASE_URL
+    from .client import ask, check_server_status, split_text, update_now, DEFAULT_BASE_URL
+    if argv[0] == "--update":
+        try:
+            print(update_now())
+        except Exception as exc:
+            print("update failed: %s" % exc, file=sys.stderr)
+            return 1
+        return 0
     if argv[0] == "--check":
         print(check_server_status(DEFAULT_BASE_URL))
         return 0

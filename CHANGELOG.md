@@ -1,25 +1,71 @@
-## 5.0.7
+## 5.0.8
 
-- Removed `bocconcini/limits.py`, the re-export facade added in 5.0.6:
-  it was extra weight with no logic of its own. The adaptive hardware
-  limits are integrated in the existing modules, as before 5.0.6 —
-  `finestra_utilizzabile` / `plan_budget` in `client.py`,
-  `matrioska_profile` in `memory.py`, RAM snapshot / granted-quota
-  readers in `ram_guard.py` — and exported from the `bocconcini`
-  package. There is no separate `limits.py` to download or import;
-  `import bocconcini.limits` failing is expected, nothing is missing.
-- Module and package version aligned at 5.0.7.
+### Added
+- `document_guarantee` policy: default `"declared"` (every Matrioska
+  renunciation declared in `reply.meta["document_guarantee"]`); `True` /
+  `"required"` raises `ModelError(kind="document_guarantee_unavailable")`
+  instead of falling back to ordinary chat. Constructor and per-call in
+  `chat_full`.
+- Single log file `~/bocconcini.log` (`BOCCONCINI_LOG_FILE` to change or
+  disable with `off`/`none`/`0`): start/end/error with numbers and
+  duration, no content, no secrets.
+- Temperature-aware pause before each Matrioska leaf:
+  `max(0, int(temp)-40)` seconds (41 C → 1 s, 42 C → 2 s); missing
+  reading means no pause, never an error.
+- Weekly update check: if PyPI has a newer version, `ask()` appends an
+  English prompt asking whether to update. Update only on explicit user
+  action: `python -m bocconcini --update` or `bocconcini.update_now()`.
+  No automatic update. Opt-out: `BOCCONCINI_NO_UPDATE_CHECK=1`.
+- `trova_fatti`: new `data` fact type — whole dates (`17 March 2031`,
+  `March 17, 2031`, `3 gennaio 2030`, ISO and numeric), no longer
+  split into month name + year fragments.
+- `ask_stepwise` tri-state result: found / `NOT FOUND` explicitly
+  declared / `MISSING_FIELD` (empty reply or label with no field),
+  rendered as `N<k>: MISSING_FIELD` with `meta["target_status"]` and
+  separate `missing_field_count` / `not_found_declared_count`;
+  preserved across checkpoint resume. Silence is no longer counted
+  as declared absence.
 
-## 5.0.6
+### Changed
+- Stronger value–object–attribute anchoring: BM25 finds the sentence,
+  then a relation check verifies negations, conditions, time references,
+  limit vs measurement, examples; unproven relation → declared NOT
+  FOUND, never a silently accepted value with the wrong owner.
+- General checkpoint (`ram_guard`) bound to worker identity, execution
+  parameters and `output_tokens`; write-ahead intent with idempotency
+  key: no silent duplicates after interruption, uncertain resume
+  declared with `CheckpointError` (`on_pending` or
+  `worker_idempotent=True` to reconcile). True exactly-once for external
+  effects requires worker cooperation — declared.
+- `ask_stepwise` checkpoint: save errors declared
+  (`meta["checkpoint_status"]`, log warning); corrupted checkpoint
+  quarantined with bytes preserved; identity covers model, client and
+  configuration (`client_id` declarable); old identity-less checkpoints
+  declared mismatch, never silently resumed.
+- Splitter respects the limit even for indivisible Python units:
+  logical boundaries preferred, otherwise sub-split at text
+  boundaries/whitespace or hard-cut within the limit; all content
+  preserved (concatenation rebuilds the original).
+- Internal dead code removed: one public door, `ask()` in, `ChatReply`
+  out; old scripts entering through internal functions no longer run.
 
-- Added `bocconcini.limits`: the public module for adaptive hardware
-  limits. It re-exports the derivation functions (`finestra_utilizzabile`,
-  `plan_budget`, `matrioska_profile`, RAM snapshot/granted-memory readers)
-  and the declared policy constants, so the adaptive-limits machinery is
-  importable the same way from GitHub and from the PyPI wheel/sdist.
-  Previously `import bocconcini.limits` failed: the logic existed inside
-  `client.py`/`memory.py`/`ram_guard.py` but no `limits.py` was shipped.
-- Module and package version aligned at 5.0.6.
+### Fixed
+- `trova_fatti` scan no longer misses whole measurements such as
+  `184.6 kPa`: extensible unit registry (Pa/kPa/MPa/GPa, bar, Nm,
+  km/h, m/s, °C/°F, %, kWh, mAh, Ω, dB, spelled-out units),
+  case-sensitive symbols so prose is not swallowed. Fragments
+  contained inside a whole measurement/date are suppressed and
+  declared in `ultimo_trova_fatti`. An exotic unit outside the
+  declared registry is still missed — declared, extensible.
+- `_coverage_reduce` no longer returns empty context for non-empty
+  input; budget reduction stays declared, not "lossless".
+- `_fit_batches` no longer passes windows larger than the available
+  space: sub-split within the space, nothing lost.
+- Extracted-values registry and locator hint now actually reach the
+  prompt (two `if False` branches blocked them).
+- Gemini: `extra_content.google.thought_signature` preserved in tool
+  calls (streaming and non-streaming), no more HTTP 400 on the next turn.
+- Module and package version aligned at 5.0.8.
 
 ## 5.0.5
 

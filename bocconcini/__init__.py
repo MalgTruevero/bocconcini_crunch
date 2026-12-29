@@ -11,6 +11,7 @@ from .client import (
     ask, check_server_status, get_n_ctx, plan_budget, finestra_utilizzabile,
     split_text_adaptive, iter_chunks_adaptive, invia_adattivo,
     lavoro_atomico, recupera_continuazione_dopo_crash,
+    check_for_update, update_now,
 )
 from .client import _stitch  # compatibilita' con test_bocconcini.py (era b._stitch nel monolite)
 from .memory import (
@@ -33,6 +34,7 @@ __all__ = [
     "ask", "check_server_status", "get_n_ctx", "plan_budget", "finestra_utilizzabile",
     "split_text_adaptive", "iter_chunks_adaptive", "invia_adattivo",
     "lavoro_atomico", "recupera_continuazione_dopo_crash",
+    "check_for_update", "update_now",
     "DocNode", "DocTree", "TreeError", "etichetta", "naviga", "albero_codice",
     "trova_fatti", "prepara_albero_ricco", "matrioska_profile", "prepare_matrioska_tree", "calibra_navigazione",
     "Spill", "spill_messaggi",

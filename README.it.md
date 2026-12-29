@@ -213,8 +213,13 @@ grandi è stata 1/6. Resta per gli esperimenti, non è raccomandata.
 ## Gli altri pezzi, in breve
 
 - **Taglio che rispetta la struttura** — `split_text` / `iter_chunks`
-  tagliano testo, Python e JSON senza mai spezzare dentro una stringa o un
-  escape. Ogni chunk porta la sua posizione esatta nella sorgente.
+  tagliano testo, Python e JSON preferendo confini logici. Dalla 5.0.8
+  il limite viene rispettato anche per una singola unità Python
+  indivisibile più grande del limite: si preferiscono confini logici
+  dentro il limite, altrimenti si sotto-taglia a confini testuali o
+  spazi, o si taglia duro dentro il limite — tutto il contenuto è
+  preservato (la concatenazione dei chunk ricostruisce l'originale).
+  Ogni chunk porta la sua posizione esatta nella sorgente.
 - **Profilo di calibrazione** — solo una sonda superata viene salvata,
   senza scadenza: è una proprietà del tuo modello e della tua
   configurazione, non del momento. I budget derivano da quelle misure,
@@ -248,9 +253,9 @@ progetto.
 ## Test
 
 ```bash
-python tests/test_bocconcini.py      # 31/31
-python tests/test_regressioni.py     # 12/12
-python tests/test_sintesi_ab.py      # 25/25
+python tests/test_bocconcini.py
+python tests/test_regressioni.py
+python tests/test_sintesi_ab.py
 python tests/benchmark_tank.py --no-model   # solo scansione, millisecondi
 ```
 
@@ -264,3 +269,86 @@ cortesia, non un obbligo di licenza.
 
 Il pacchetto su PyPI è `bocconcini`; il repository è `bocconcini_crunch`.
 Edizione inglese: [README.md](README.md).
+
+## Contributori
+
+- **r4mp** — rapporto di prova su hardware molto diverso (host da 124 GB, Qwen 35B via llama.cpp, finestra cognitiva verificata di almeno 45.104 token), ha trovato due finestre di calibrazione in cache false causate da errori di trasporto e un salto silenzioso del fit-guard, e ha contribuito alla correzione con test su server finto (PR #3).
+- [John6666](https://huggingface.co/John6666) — primo tester indipendente del kit pubblico (forum Hugging Face, 29 dic 2026): prova completa a 10x, 4/4 valori esatti più un NOT FOUND corretto, e tre segnalazioni precise (controllo di ancoraggio debole, trova_fatti che manca un valore in kPa e una data spezzata, campo vuoto contato come missing_declared).
+- [nootxlm](https://huggingface.co/nootxlm) (1OF1 · Agent Embassy) — secondo tester indipendente, primo su un normale PC di casa (16 GB di RAM, Ministral 3 8B): prova a 10x, 4/4 valori esatti più un NOT FOUND dichiarato, confermando in modo indipendente i valori mancati dalla scansione trova_fatti.
+
+## Cosa cambia in 5.0.8
+
+- **Ancoraggio valore–oggetto–attributo rafforzato.** BM25 trova la
+  frase, poi un controllo di relazione verifica negazioni, condizioni,
+  riferimenti temporali, limite vs misura ed esempi. Se la relazione non
+  è dimostrata, il risultato è un NOT FOUND dichiarato: un valore col
+  proprietario sbagliato non viene mai accettato in silenzio.
+- **Scansione `trova_fatti`: misure intere e date intere.**
+  `184.6 kPa` ora è trovato come una sola misura (registro unità
+  estensibile: Pa/kPa/MPa/GPa, bar, Nm, km/h, m/s, °C/°F, %, kWh,
+  mAh, Ω, dB e unità scritte per esteso; i simboli sono
+  case-sensitive, così la prosa non viene inghiottita). Le date sono
+  un nuovo tipo di fatto `data`, trovato intero: `17 March 2031`,
+  `March 17, 2031`, `3 gennaio 2030`, date ISO e numeriche — niente
+  più `March` e `2031` come frammenti separati. I frammenti contenuti
+  in una misura/data intera sono soppressi e dichiarati in
+  `ultimo_trova_fatti`. Limite onesto: un'unità esotica fuori dal
+  registro dichiarato resta mancata; il registro è estensibile.
+- **Campo vuoto non è NOT FOUND.** `ask_stepwise` è tri-stato:
+  valore trovato, `NOT FOUND` dichiarato esplicitamente dal modello,
+  oppure `MISSING_FIELD` quando il modello risponde vuoto o con
+  un'etichetta senza campo. Il testo rende `N<k>: MISSING_FIELD`, mai
+  un NOT FOUND piatto, e `meta["target_status"]` porta lo stato per
+  target con conteggi separati `missing_field_count` /
+  `not_found_declared_count`. Il silenzio non è più contato come
+  assenza dichiarata; lo stato si conserva alla ripresa da
+  checkpoint.
+- **Politica `document_guarantee`.** Predefinita `"declared"`: ogni
+  rinuncia di Matrioska è dichiarata in
+  `reply.meta["document_guarantee"]`. Impostala a `True` / `"required"`
+  e, se la garanzia documentale non può essere fornita, ricevi
+  `ModelError(kind="document_guarantee_unavailable")` invece di una
+  caduta silenziosa in chat ordinaria. Impostabile sul costruttore e
+  per chiamata in `chat_full`.
+- **Checkpoint generale (`ram_guard`) legato all'identità.** Il
+  checkpoint è legato all'identità del worker, ai parametri di
+  esecuzione e a `output_tokens`: un worker diverso non riusa più in
+  silenzio il risultato precedente. L'intento è salvato prima del
+  worker (write-ahead) con una chiave di idempotenza: dopo
+  un'interruzione niente duplicati silenziosi; una ripresa incerta è
+  dichiarata con `CheckpointError`, riconciliabile con `on_pending` o
+  `worker_idempotent=True`. Il vero exactly-once per effetti esterni
+  richiede la cooperazione del worker: è dichiarato, non promesso.
+- **Onestà del checkpoint di `ask_stepwise`.** Gli errori di salvataggio
+  non sono più nascosti (`meta["checkpoint_status"]`, warning nel log);
+  un checkpoint corrotto è dichiarato e messo in quarantena con i byte
+  preservati; l'identità del checkpoint copre anche modello, client e
+  configurazione (`client_id` dichiarabile); i checkpoint vecchi senza
+  identità sono dichiarati mismatch, mai ripresi in silenzio.
+- **`_coverage_reduce`** non restituisce più un contesto vuoto per input
+  non vuoto; la riduzione a budget resta dichiarata, non "lossless".
+- **`_fit_batches`** non lascia più passare finestre più grandi dello
+  spazio disponibile: sotto-taglio dentro lo spazio, niente perso.
+- **Il registro dei valori già estratti e il suggerimento locator ora
+  arrivano davvero nel prompt** (prima due rami `if False` li
+  bloccavano).
+- **Gemini:** `extra_content.google.thought_signature` è preservato
+  nelle chiamate con strumenti (streaming e non), così il turno
+  successivo non riceve HTTP 400.
+- **Log unico `~/bocconcini.log`** (variabile `BOCCONCINI_LOG_FILE` per
+  cambiarlo o disattivarlo con `off`/`none`/`0`): start/end/error con
+  numeri e durata, senza contenuti né segreti. Seguilo dal vivo con
+  `tail -f ~/bocconcini.log`.
+- **Attesa prima di ogni foglia Matrioska** in base alla temperatura del
+  telefono (41 C → 1 s, 42 C → 2 s, formula `max(0, int(temp)-40)`);
+  lettura assente = nessuna attesa, mai un errore.
+- **Controllo versione una volta a settimana.** Se su PyPI c'è una
+  versione nuova, `ask()` appende un prompt in inglese che chiede se
+  aggiornare. L'aggiornamento parte SOLO su azione esplicita
+  dell'utente: `python -m bocconcini --update` oppure
+  `bocconcini.update_now()`. Nessun aggiornamento automatico. Opt-out:
+  `BOCCONCINI_NO_UPDATE_CHECK=1`.
+- **Codice morto interno rimosso.** Resta una sola porta pubblica:
+  `ask()` in entrata, `ChatReply` in uscita; i vecchi script che
+  entravano dalle funzioni interne non partono più.
+- Versione modulo e pacchetto allineata a 5.0.8.

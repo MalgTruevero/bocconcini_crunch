@@ -17,13 +17,14 @@ Main features
 
 Chunking guarantees
   * every non-whitespace character is covered by at least one chunk (whitespace-only chunks are dropped);
-  * chunks never exceed ``max_chars``/``max_tokens`` EXCEPT for an indivisible Python logical unit
-    (string/docstring/brackets, or the whole remainder when tokenize fails): the overshoot is the
-    minimum needed (first useful logical-line end, else end of text) and is declared on the chunk
-    (``oversize=True``, ``oversize_reason`` with the actual chars/max and tokens/max numbers);
+  * chunks never exceed ``max_chars``/``max_tokens`` (down to the 1-character structural minimum
+    when a single character already exceeds the token budget);
   * the token limit uses an estimate (or your local counter);
-  * Python is cut at logical-line ends (never inside strings/docstrings/brackets); Python overlap
-    starts only at a logical-line end (never inside a unit);
+  * Python prefers logical-line ends when they fit within the limit; when a logical unit does not
+    fit or ``tokenize`` fails, it is sub-split deterministically at text boundaries/whitespace or
+    hard-fit within ``max_chars``/``max_tokens`` without losing non-whitespace characters; Python
+    overlap aligns to a logical-line end (or text boundary when ``tokenize`` fails) when one lies
+    after ``start``, otherwise advances to ``end``;
   * JSON is cut outside strings; prose at paragraph > line > sentence > whitespace.
 
 Android/Termux: call from a worker thread, never from the UI thread.
@@ -62,7 +63,7 @@ CHANGELOG 5.0.2 (changes to 5.0.1; tests 43/43 + 25/25 A+B on PC and Termux)
     falls back to the deterministic draft. _grounded_value() normalises
     separators (/, =, e, +, -) before comparing: same words, same order,
     different punctuation still grounds; paraphrase is still refused.
-    Windows are never dropped by _pack_windows any more: _ask_windows()
+    Windows are never dropped: _ask_windows()
     batches them by room, so a late window is never lost.
   * albero_codice: the trailing empty line of a file ending in "\\n" no
     longer counts as an extra line (lossless test green).
@@ -167,6 +168,7 @@ CHANGELOG 4.0.2 (checked against a fake server, not a live one)
 from __future__ import annotations
 
 import bisect
+import copy
 from array import array
 import hashlib
 import http.client
@@ -179,6 +181,7 @@ import re
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 import tokenize
@@ -191,7 +194,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
-__version__ = "5.0.7"
+__version__ = "5.0.8"
 __all__ = [
     "Chunk", "ChatReply", "ModelError", "TokenCounter", "TokenCounterLike",
     "estimate_tokens", "estimate_tokens_dettagliato", "detect_kind", "detect_kind_dettagliato", "iter_chunks", "split_text", "split_thinking", "strip_thinking",
@@ -242,9 +245,93 @@ __all__ = [
     "RIDUZIONE_TESTO_SOGLIA_CHAR", "RIDUZIONE_CODA_CHAR",
     "FOGLIA_MIN_DIVISORE", "FOGLIA_OVERLAP_DIVISORE", "SPILL_DIGEST_BYTE",
     "calcola_timeout_adattivo_dettagliato",
+    "check_for_update", "update_now",
+    "UPDATE_CHECK_INTERVAL_S", "UPDATE_CHECK_TIMEOUT_S", "UPDATE_PYPI_URL", "UPDATE_ERRORE_CHARS",
 ]
 
 log = logging.getLogger("bocconcini")
+_BOCCONCINI_LOG_HANDLER_ATTR = "_bocconcini_file_log"
+
+
+class _FlushingFileHandler(logging.FileHandler):
+    """Append FileHandler that flushes every record for live tail -f."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        super().emit(record)
+        if self.stream is not None:
+            try:
+                self.flush()
+            except Exception:
+                pass
+
+
+def _setup_file_logging(logger: logging.Logger) -> None:
+    """Attach one idempotent append FileHandler on logger 'bocconcini'.
+
+    Writes to BOCCONCINI_LOG_FILE (relative paths allowed) or ~/bocconcini.log.
+    Values off/none/0 (case-insensitive) disable the file log.
+    Never raises so logging setup cannot break library import.
+    """
+    try:
+        raw = os.environ.get("BOCCONCINI_LOG_FILE")
+        if raw is not None:
+            raw = raw.strip()
+        if raw and raw.lower() in ("off", "none", "0"):
+            return
+        target = os.path.expanduser(raw if raw else "~/bocconcini.log")
+        abs_path = os.path.abspath(target)
+        for existing in list(logger.handlers):
+            if getattr(existing, _BOCCONCINI_LOG_HANDLER_ATTR, False):
+                if getattr(existing, "_bocconcini_log_path", None) == abs_path:
+                    if logger.level == logging.NOTSET:
+                        logger.setLevel(logging.INFO)
+                    return
+                logger.removeHandler(existing)
+                try:
+                    existing.close()
+                except Exception:
+                    pass
+        parent = os.path.dirname(abs_path)
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        handler = _FlushingFileHandler(target, mode="a", encoding="utf-8", delay=False)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        setattr(handler, _BOCCONCINI_LOG_HANDLER_ATTR, True)
+        setattr(handler, "_bocconcini_log_path", abs_path)
+        if logger.level == logging.NOTSET:
+            logger.setLevel(logging.INFO)
+        logger.addHandler(handler)
+    except Exception:
+        pass
+
+
+_setup_file_logging(log)
+
+
+def _log_chat_full_end(t0: float, reply: "ChatReply") -> None:
+    try:
+        dur = time.monotonic() - t0
+        meta = reply.meta if isinstance(reply.meta, dict) else {}
+        parts = [
+            "dur=%.3fs" % dur,
+            "resp_chars=%d" % len(_as_text(reply.text)),
+        ]
+        if reply.tokens:
+            parts.append("tokens=%d" % reply.tokens)
+        if reply.finish_reason:
+            parts.append("finish_reason=%s" % reply.finish_reason)
+        if meta.get("route") is not None:
+            parts.append("route=%s" % meta["route"])
+        if meta.get("leaves") is not None:
+            parts.append("leaves=%s" % meta["leaves"])
+        if meta.get("coverage") is not None:
+            cov = meta["coverage"]
+            parts.append(("coverage=%.3f" % cov) if _num_finito(cov) else ("coverage=%s" % cov))
+        log.info("chat_full end %s", " ".join(parts))
+    except Exception:
+        pass
+
+
 TokenCounterLike = Callable[[str], int]
 
 def _env_int(name: str) -> int:
@@ -417,12 +504,84 @@ class ModelError(RuntimeError):
     """Server unreachable, HTTP error, aborted stream or empty answer.
 
     ``kind`` is one of: connection, http, aborted, stream_interrupted, protocol,
-    context_overflow, empty, busy, server. ``reply`` carries any partial ChatReply.
+    context_overflow, empty, busy, server, document_guarantee_unavailable.
+    ``reply`` carries any partial ChatReply. A document_guarantee_unavailable
+    error also carries ``.document_guarantee`` (the status dict).
     """
     def __init__(self, message: str = "", reply: Optional["ChatReply"] = None, kind: str = "") -> None:
         super().__init__(message)
         self.reply = reply
         self.kind = kind
+
+
+# ----------------------------------------------------------------------------
+# Document guarantee policy: pure helpers (normalize, status, refusal).
+# ----------------------------------------------------------------------------
+def _document_guarantee_mode(value: Any) -> Optional[str]:
+    """Normalize the document_guarantee policy; ValueError on anything else.
+
+    None = inherit (call -> constructor -> default "declared");
+    False/"declared" = declared-only; True/"required"/"strict" = mandatory.
+    """
+    if value is None:
+        return None
+    if value is False:
+        return "declared"
+    if value is True:
+        return "required"
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v == "declared":
+            return "declared"
+        if v in ("required", "strict"):
+            return "required"
+    raise ValueError("document_guarantee deve essere None (eredita), False/'declared' "
+                     "o True/'required'/'strict': %r" % (value,))
+
+
+def _guarantee_status(required: bool, provided: bool, route: str, reason: str,
+                      detail: str, **evidence: Any) -> Dict[str, Any]:
+    """One status dict for every chat_full reply (meta["document_guarantee"]).
+
+    route: direct/matrioska/ordinary/internal. reason is a stable code;
+    evidence (cognitive_limit, prompt_tokens, coverage, leaves_truncated, ...)
+    is included only when known (None values dropped).
+    """
+    status: Dict[str, Any] = {"required": bool(required), "provided": bool(provided),
+                              "status": "provided" if provided else "not_guaranteed",
+                              "route": route, "reason": reason, "detail": detail}
+    status.update({k: v for k, v in evidence.items() if v is not None})
+    return status
+
+
+def _guarantee_refusal(status: Dict[str, Any], reply: Optional["ChatReply"] = None) -> ModelError:
+    """ModelError for a required guarantee that was not provided (never silent)."""
+    if reply is None:
+        outcome = "ordinary chat was not used"
+    else:
+        outcome = "the attached reply does not carry the guarantee"
+    exc = ModelError("document guarantee required but not provided (%s): %s; %s"
+                     % (status.get("reason", ""), status.get("detail", ""), outcome),
+                     reply=reply, kind="document_guarantee_unavailable")
+    exc.document_guarantee = status
+    return exc
+
+
+def _covered_chars(intervals: Iterable[Tuple[int, int]], total: int) -> int:
+    """Length of the TRUE union of [start, end) chunk intervals, clipped to total.
+
+    A gap between chunks stays uncovered: coverage measures how much of the
+    document was actually read, not how far the first contiguous run reached.
+    """
+    covered = 0
+    end_seen = 0
+    for start, end in sorted(intervals):
+        start = max(0, min(start, total))
+        end = max(start, min(end, total))
+        if end > end_seen:
+            covered += end - max(start, end_seen)
+            end_seen = end
+    return covered
 
 
 # ----------------------------------------------------------------------------
@@ -899,6 +1058,48 @@ def _soft_cut(text: str, a: int, hard_end: int, kind: str) -> int:
     return k + 1 if k >= a else hard_end
 
 
+_PY_SUB_PATTERNS = (
+    (re.compile(r"\n[ \t]*\n+"), 4),
+    (re.compile(r"\n"), 3),
+    (re.compile(r"[.!?\u2026][\"'\u00bb\u201d)\]]*[ \t]+"), 2),
+)
+
+
+def _soft_cut_python(text: str, a: int, hard_end: int) -> int:
+    """Last whitespace boundary ending in [a, hard_end], else hard_end."""
+    if a >= hard_end:
+        return hard_end
+    lo = max(0, a - 1)
+    best = -1
+    for ws in (" ", "\n", "\t", "\r"):
+        k = text.rfind(ws, lo, hard_end)
+        if k > best:
+            best = k
+    return best + 1 if best >= lo else hard_end
+
+
+def _python_sub_cut(text: str, start: int, a: int, hard_end: int) -> int:
+    """Deterministic fallback cut in [a, hard_end] for oversized Python units.
+
+    Prefers paragraph > newline > sentence boundaries (same rules as
+    _text_boundaries), then whitespace, then hard_end. Never exceeds hard_end.
+    """
+    if a >= hard_end:
+        return hard_end
+    window = text[start:hard_end]
+    best_prio = 0
+    best_off = -1
+    for rx, prio in _PY_SUB_PATTERNS:
+        for m in rx.finditer(window):
+            off = start + m.end()
+            if a <= off <= hard_end and (prio > best_prio or (prio == best_prio and off > best_off)):
+                best_prio = prio
+                best_off = off
+    if best_off >= a:
+        return best_off
+    return _soft_cut_python(text, max(start + 1, a), hard_end)
+
+
 # ----------------------------------------------------------------------------
 # Thermal guard (battery temperature, never blocks the caller)
 # ----------------------------------------------------------------------------
@@ -1109,10 +1310,9 @@ def _thermal_scale(provider: Optional[Callable[[], float]]) -> float:
 class Chunk:
     """A [start, end) slice of ``source``; text is copied only when ``.text`` is read.
 
-    ``oversize``/``oversize_reason``: dichiarazione (default False/"") per il
-    chunk Python che supera il tetto perche' l'unita' logica e' indivisibile;
-    la reason riporta chars/max e tokens/max effettivi. I chunk normali hanno
-    oversize=False e reason vuota.
+    ``oversize``/``oversize_reason``: campi mantenuti per compatibilita'
+    (default False/""; ``iter_chunks`` sotto-taglia anche il ramo Python entro
+    ``max_chars``/``max_tokens`` senza eccezioni indivisibili).
     """
     source: str = field(repr=False)
     start: int = 0
@@ -1174,11 +1374,13 @@ def iter_chunks(text: str, name: str = "text", *, kind: Optional[str] = None,
     structural minimum; overlap=0 is the declared structural choice (no
     duplication unless asked).
 
-    Python: l'unita' logica (stringa/docstring/parentesi) e' indivisibile. Se
-    nessun confine cade nella finestra il chunk arriva alla prima fine di riga
-    logica utile oltre il tetto (minimo indispensabile) ed e' dichiarato con
-    ``oversize=True`` e ``oversize_reason`` (chars/max e tokens/max effettivi);
-    se tokenize fallisce, il resto e' un'unica unita' indivisibile dichiarata.
+    Python: preferisce i confini di riga logica quando entrano nel limite. Se
+    nessun confine logico cade nella finestra (o se ``tokenize`` fallisce),
+    sotto-taglia in modo deterministico a confini testuali/whitespace o hard-fit
+    entro ``max_chars``/``max_tokens`` senza perdere caratteri non-spazio
+    (nessuna eccezione indivisibile; ``oversize`` resta False). L'overlap
+    Python si allinea al confine precedente utile (> start), altrimenti avanza
+    a ``end``.
     Text/json/jsonish: comportamento invariato."""
     missing = [n for n, v in (("max_chars", max_chars), ("max_tokens", max_tokens)) if v is None]
     if missing:
@@ -1195,14 +1397,14 @@ def iter_chunks(text: str, name: str = "text", *, kind: Optional[str] = None,
     if not text:
         return
     kind = kind or detect_kind(text, name)
-    py_indivisibile = False
+    py_logical = False
     if kind == "python":
         pairs = _python_boundaries(text)
-        if pairs is None:
-            # tokenize fallito: niente tagli testo arbitrari dentro unita'
-            # Python; il resto del testo e' indivisibile dichiarato.
-            py_indivisibile = True
-            pairs = []
+        if pairs is not None:
+            py_logical = True
+        else:
+            # tokenize fallito: ripiega sui confini testuali e rispetta i limiti
+            pairs = _text_boundaries(text)
         pairs.sort()
         offs, prios = [o for o, _ in pairs], [p for _, p in pairs]
     else:
@@ -1223,14 +1425,17 @@ def iter_chunks(text: str, name: str = "text", *, kind: Optional[str] = None,
             hi = bisect.bisect_right(offs, hard_end)
             if lo >= hi:
                 if kind == "python":
-                    if hi > 0 and offs[hi - 1] > start:
+                    if py_logical and hi > 0 and offs[hi - 1] > start:
                         # confine logico <= hard_end ma prima di start+min_c:
-                        # chunk piu' piccolo, non oversize (mai taglio arbitrario)
+                        # chunk piu' piccolo che rispetta il confine logico nel limite
                         end = offs[hi - 1]
+                    elif py_logical:
+                        # nessun confine logico in (start, hard_end]: sotto-taglia
+                        # a confini testuali/whitespace o hard-fit entro hard_end
+                        end = _python_sub_cut(text, start, start + min_c, hard_end)
                     else:
-                        # unita' indivisibile: primo confine logico oltre
-                        # hard_end; se non esiste, fine testo (oversize dichiarato)
-                        end = offs[hi] if hi < len(offs) else n
+                        # tokenize fallito: nessun confine testuale in [start+min_c, hard_end]
+                        end = _soft_cut_python(text, start + min_c, hard_end)
                 elif kind in ("json", "jsonish") and hi > 0 and offs[hi - 1] > start:
                     end = offs[hi - 1]            # a real cut closer than min_chars beats a cut inside a string
                 else:
@@ -1247,13 +1452,6 @@ def iter_chunks(text: str, name: str = "text", *, kind: Optional[str] = None,
             end = _escape_safe(text, end, start)
         end = max(end, start + 1)
         oversize, oversize_reason = False, ""
-        if kind == "python" and end > hard_end:
-            toks = _count(text[start:end], kind, token_counter)
-            oversize = True
-            oversize_reason = ("unita' logica Python indivisibile: chars=%d/max=%d tokens=%d/max=%d"
-                               % (end - start, eff_chars, toks, eff_tokens))
-            if py_indivisibile:
-                oversize_reason += " (tokenize fallito: nessun confine logico disponibile)"
         if text[start:end].strip():
             yield Chunk(text, start, end, kind, oversize, oversize_reason)
         if end >= n:
@@ -1264,9 +1462,8 @@ def iter_chunks(text: str, name: str = "text", *, kind: Optional[str] = None,
         # overlap text repeats, without overlap coverage is contiguous.
         nxt = end - overlap if overlap else end
         if kind == "python" and overlap and nxt < end:
-            # l'overlap non puo' iniziare dentro un'unita' logica: allinea al
-            # confine logico precedente utile (> start); se non esiste, niente
-            # overlap per questo passo (avanza a end), mai start+1 dentro unita'.
+            # allinea l'overlap al confine logico (o testuale se tokenize e'
+            # fallito) precedente utile (> start); se non esiste, avanza a end.
             i = bisect.bisect_right(offs, nxt) - 1
             nxt = offs[i] if i >= 0 and offs[i] > start else end
         if nxt <= start:
@@ -1812,86 +2009,6 @@ def calcola_timeout_adattivo(prompt_tokens: int = 0, max_tokens: int = 512, temp
     return calcola_timeout_adattivo_dettagliato(prompt_tokens, max_tokens, temp, tps_reale, prefill_tps,
                                                 minimo, massimo, modalita_tartaruga)["timeout_s"]
 
-
-class SpeedLearner:
-    """EWMA di velocita' con prior dichiarato e evidenza per campione.
-
-    I prior (``SPEEDLEARNER_PRIOR_*``) e l'errore iniziale sono politica
-    dichiarata, NON misure: ``stato()`` lo dice (``sorgente``). Un campione
-    scartato (non finito o <= 0) e' dichiarato col motivo, non sparisce; il
-    valore grezzo accettato e' tenuto senza clamp (anche se assurdo).
-    ``samples`` conta solo le osservazioni con almeno un campione accettato.
-    """
-    def __init__(self, prefill_tps: float = SPEEDLEARNER_PRIOR_PREFILL, gen_tps: float = SPEEDLEARNER_PRIOR_GEN,
-                 alpha: float = SPEEDLEARNER_ALPHA, errore_iniziale: float = SPEEDLEARNER_ERRORE_INIZIALE) -> None:
-        for _nome, _val in (("prefill_tps", prefill_tps), ("gen_tps", gen_tps)):
-            if not _num_finito(_val) or _val <= 0:
-                raise ValueError("%s deve essere un numero finito > 0 (bool rifiutato): %r" % (_nome, _val))
-        if not _num_finito(alpha) or not (0 < alpha <= 1):
-            raise ValueError("alpha deve essere un numero finito in (0,1] (bool rifiutato): %r" % (alpha,))
-        if not _num_finito(errore_iniziale) or errore_iniziale < 0:
-            raise ValueError("errore_iniziale deve essere un numero finito >= 0 (bool rifiutato): %r" % (errore_iniziale,))
-        self.prefill_tps = float(prefill_tps)
-        self.gen_tps = float(gen_tps)
-        self.alpha = float(alpha)
-        self.samples = 0
-        self.err = float(errore_iniziale)
-        self._prior = {"prefill_tps": self.prefill_tps, "gen_tps": self.gen_tps}
-
-    def _campione(self, tokens: Any, secondi: Any) -> Tuple[Optional[float], bool, Optional[str]]:
-        if tokens is None or secondi is None:
-            return None, False, "dati assenti"
-        if not _num_finito(tokens) or not _num_finito(secondi):
-            return None, False, "dati non finiti (bool rifiutato)"
-        if tokens <= 0 or secondi <= 0:
-            return None, False, "token o durata <= 0"
-        return tokens / secondi, True, None
-
-    def observe(self, prompt_tokens: Any, gen_tokens: Any, prefill_s: Any, gen_s: Any) -> Dict[str, Any]:
-        """Aggiorna l'EWMA e ritorna l'evidenza {prefill, gen, samples}.
-
-        ``samples`` cresce solo se almeno un campione e' accettato (prima
-        contava anche le osservazioni vuote: cambio dichiarato, punto07o).
-        """
-        ev: Dict[str, Any] = {}
-        accettato = False
-        for _lato, _tok, _s in (("prefill", prompt_tokens, prefill_s), ("gen", gen_tokens, gen_s)):
-            campione, ok, motivo = self._campione(_tok, _s)
-            if ok:
-                attuale = self.prefill_tps if _lato == "prefill" else self.gen_tps
-                nuovo = (1 - self.alpha) * attuale + self.alpha * campione
-                if _lato == "prefill":
-                    self.prefill_tps = nuovo
-                else:
-                    self.gen_tps = nuovo
-                accettato = True
-            ev[_lato] = {"campione": campione, "accettato": ok, "motivo": motivo}
-        if accettato:
-            self.samples += 1
-        ev["samples"] = self.samples
-        return ev
-
-    def stato(self) -> Dict[str, Any]:
-        return {"prefill_tps": self.prefill_tps, "gen_tps": self.gen_tps, "alpha": self.alpha,
-                "samples": self.samples, "err": self.err,
-                "sorgente": "misurato" if self.samples > 0 else "prior_dichiarato",
-                "prior": dict(self._prior)}
-
-    def predict(self, prompt_tokens: float, max_out: float) -> Tuple[float, float]:
-        d = self.predict_dettagliato(prompt_tokens, max_out)
-        return d["base_s"], d["timeout_s"]
-
-    def predict_dettagliato(self, prompt_tokens: float, max_out: float) -> Dict[str, Any]:
-        """Numeri identici a ``predict``; margine e pavimento sono politica dichiarata."""
-        base = prompt_tokens / max(self.prefill_tps, SPEEDLEARNER_TPS_MIN) + max_out / max(self.gen_tps, SPEEDLEARNER_TPS_MIN)
-        margine_err = min(SPEEDLEARNER_MARGINE_ERR_MAX, self.err)
-        timeout_s = base * (SPEEDLEARNER_MARGINE_BASE + margine_err) + SPEEDLEARNER_MARGINE_S
-        return {"base_s": base, "timeout_s": timeout_s,
-                "margine": {"base": SPEEDLEARNER_MARGINE_BASE, "err": self.err,
-                            "err_max": SPEEDLEARNER_MARGINE_ERR_MAX, "margine_err": margine_err,
-                            "s": SPEEDLEARNER_MARGINE_S},
-                "tps_min": SPEEDLEARNER_TPS_MIN,
-                "politica": "predict_dichiarato_non_misura"}
 
 def calcola_spazio_rimasto(prompt_base: str, base_url: str = DEFAULT_BASE_URL, margine_sicurezza: float = 0.85,
                            token_counter: Optional[Any] = None, kind: str = "text", *,
@@ -2514,6 +2631,27 @@ class ChatReply:
     meta: Dict[str, Any] = field(default_factory=dict)
 
 
+def _merge_extra_content(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
+    """Deep-merge provider ``extra_content`` fragments into ``dst``.
+
+    Gemini (OpenAI-compatible) puts an opaque ``thought_signature`` under
+    ``extra_content.google`` and requires it back verbatim on the assistant
+    turn; it may arrive in a later delta, or split across nested dicts
+    (``{"google": {...}}`` then ``{"google": {...}}`` again). Values are
+    deep-copied so later mutation of a source delta cannot alter the
+    accumulator, and an empty later fragment never erases a value already
+    received. The values themselves are never logged.
+    """
+    for key, value in src.items():
+        cur = dst.get(key)
+        if isinstance(cur, dict) and isinstance(value, dict):
+            _merge_extra_content(cur, value)
+        elif value is None or value == "" or value == [] or value == {}:
+            dst.setdefault(key, copy.deepcopy(value))
+        else:
+            dst[key] = copy.deepcopy(value)
+
+
 def _merge_tool_delta(acc: Dict[int, Dict[str, Any]], delta: Dict[str, Any]) -> None:
     fn = delta.get("function") if isinstance(delta.get("function"), dict) else {}
     name = fn.get("name") if isinstance(fn.get("name"), str) else delta.get("name")
@@ -2532,12 +2670,26 @@ def _merge_tool_delta(acc: Dict[int, Dict[str, Any]], delta: Dict[str, Any]) -> 
         cur["function"]["arguments"] += json.dumps(args, ensure_ascii=False)
     elif isinstance(args, str):
         cur["function"]["arguments"] += args
+    # extra_content (e.g. Gemini thought_signature): keep it intact on the
+    # call, whether it rides the first delta or a later one. A copy nested
+    # under "function" is promoted to the top level, where providers expect
+    # it back; the top-level copy, merged last, wins on conflicting leaves.
+    for extra in (fn.get("extra_content"), delta.get("extra_content")):
+        if isinstance(extra, dict):
+            if not isinstance(cur.get("extra_content"), dict):
+                cur["extra_content"] = {}
+            _merge_extra_content(cur["extra_content"], extra)
+        elif extra is not None and (extra or "extra_content" not in cur):
+            cur["extra_content"] = copy.deepcopy(extra)
 
 
 def _finalize_tool_calls(acc: Dict[int, Dict[str, Any]]) -> List[Dict[str, Any]]:
     out = []
     for n, idx in enumerate(sorted(acc)):
-        call = acc[idx]
+        call = dict(acc[idx])
+        call["function"] = dict(call["function"])
+        if "extra_content" in call:
+            call["extra_content"] = copy.deepcopy(call["extra_content"])
         call["id"] = call["id"] or "call_%d" % n
         call["function"]["arguments"] = call["function"]["arguments"] or "{}"
         out.append(call)
@@ -3011,6 +3163,38 @@ def _cut_strong(exc: "ModelError", nodes: List[str], meta: Dict[str, Any]) -> No
                 exc.kind, len(nodes))
 
 
+def _matrioska_thermal_wait(
+    reader: Optional[Callable[[], Optional[float]]] = None,
+    sleeper: Optional[Callable[[float], Any]] = None,
+) -> int:
+    """Fresh battery-temperature guard before sending a Matrioska leaf.
+
+    Sleeps max(0, int(temp) - 40) seconds (41.x -> 1s, 42.x -> 2s, ...).
+    Below 41 C or when unavailable/invalid: waits 0s and never raises.
+    """
+    read_fn = _battery_temp_once if reader is None else reader
+    sleep_fn = time.sleep if sleeper is None else sleeper
+    temp: Optional[float] = None
+    try:
+        raw = read_fn()
+        if _num_finito(raw):
+            temp = float(raw)
+    except Exception as exc:
+        log.debug("matrioska battery temp read failed: %s", exc)
+        temp = None
+    wait = max(0, int(temp) - 40) if temp is not None else 0
+    if temp is None:
+        log.info("matrioska battery temp=None wait=0s")
+    else:
+        log.info("matrioska battery temp=%.1fC wait=%ds", temp, wait)
+    if wait > 0:
+        try:
+            sleep_fn(wait)
+        except Exception as exc:
+            log.debug("matrioska thermal sleep failed: %s", exc)
+    return wait
+
+
 class LlamaCppClient:
     """Chat client for llama.cpp, KoboldCpp and Ollama (``flavor='llama'``).
 
@@ -3019,6 +3203,13 @@ class LlamaCppClient:
     finished with continuation turns instead of one endless generation.
     ``allow_insecure_http_api_key=True``: opt-in esplicito al trasporto non cifrato
     (privato != sicuro); senza, la chiave su http non-loopback e' rifiutata.
+    ``document_guarantee``: politica documentale di default del client.
+    None eredita il default "declared"; False/"declared" = una garanzia mancante
+    e' dichiarata in reply.meta["document_guarantee"] ma la chat ordinaria procede;
+    True/"required" ("strict" accettato) = garanzia obbligatoria: se non fornita,
+    chat_full solleva ModelError(kind="document_guarantee_unavailable") invece di
+    rispondere in modo non garantito. Valori invalidi: ValueError alla costruzione.
+    Ogni chiamata puo' sovrascrivere la politica con document_guarantee= in chat_full.
     """
     flavor = "llama"
     # POLITICA dichiarata dell'host (non misura), punto07o: valori storici invariati.
@@ -3061,11 +3252,15 @@ class LlamaCppClient:
                  riduzione_budget_tempo_s: Optional[float] = None,
                  riduzione_per_min_token: Optional[int] = None,
                  allow_insecure_http_api_key: bool = False,
+                 document_guarantee: Any = None,
                  **_ignored: Any) -> None:
         self.base_url = _check_base_url(base_url)
         if not (0 < ctx_margin <= 1):
             raise ValueError("ctx_margin deve essere in (0,1]: %r" % (ctx_margin,))
         self.ctx_margin = float(ctx_margin)
+        # Politica documentale normalizzata prima di detect/network: None eredita
+        # il default dichiarato; un valore invalido e' ValueError qui, subito.
+        self.document_guarantee = _document_guarantee_mode(document_guarantee) or "declared"
         # POLITICA dichiarata (punto07p 4.12): None = env BOCCONCINI_SPILL_CHARS
         # come oggi, 0 = off esplicito (vince sull'env), > 0 = soglia in caratteri.
         if spill_chars is not None and (not isinstance(spill_chars, int)
@@ -4953,8 +5148,15 @@ class LlamaCppClient:
         return out[:cap]
 
     def _coverage_reduce(self, original, target, q):
-        """Lossless fallback: verbatim sections carrying technical markers/specs,
-        packed to budget. Never blind head+tail (that loses information)."""
+        """Best-effort verbatim fallback packed to token budget (NOT lossless when
+        reducing): ranks all sections by query conditions, query terms, and
+        technical markers/codes, takes relevant lines verbatim (or a verbatim
+        window around a condition/marker/code/query word when a single line
+        exceeds the remaining budget) for oversized sections, and falls back
+        to head+tail within budget so a non-empty input with target > 0 never
+        returns empty."""
+        if not original or target <= 0:
+            return ""
         blocks, cur = [], []
         for ln in original.splitlines(keepends=True):
             if ln.startswith("## ") and cur:
@@ -4962,16 +5164,151 @@ class LlamaCppClient:
             cur.append(ln)
         if cur:
             blocks.append("".join(cur))
-        sel = [b for b in blocks if ("Marcatore:" in b) or ("Specifica ufficiale:" in b) or re.search(r'[A-Z]{2,}-\d+', b)]
+        _has_marker = lambda s: (
+            ("Marcatore:" in s) or ("Specifica ufficiale:" in s) or bool(re.search(r'[A-Z]{2,}-\d+', s))
+        )
         words = set(_words(q or ""))
         conds = [c.strip() for c in re.findall(r'\|\s*([^)]+)\)', q or "")]
-        sel.sort(key=lambda b: (-sum(c in b for c in conds), -sum(w in b for w in words)))
-        out, used = [], 0
+        sel = sorted(
+            blocks,
+            key=lambda b: (
+                -sum(c in b for c in conds),
+                -sum(w in b.lower() for w in words),
+                -int(_has_marker(b)),
+            ),
+        )
+        cpt = _cpt("text")
+
+        def _stats(s):
+            a = len(s.encode("ascii", "ignore"))
+            return a, len(s) - a
+
+        def _est(a, n):
+            return 0 if (a == 0 and n == 0) else int(a / cpt + n) + 1
+
+        def _win_for_span(ln, s, e, pa, pn, lsep):
+            if _est(pa + lsep, pn) > target or not ln:
+                return None
+            n = len(ln)
+            mid = (s + e) // 2
+
+            def _slice(width):
+                if width >= n:
+                    return ln
+                st = max(0, mid - width // 2)
+                en = st + width
+                if en > n:
+                    en = n
+                    st = max(0, en - width)
+                return ln[st:en]
+
+            lo, hi, best = 1, n, None
+            while lo <= hi:
+                w = (lo + hi) // 2
+                cand = _slice(w)
+                wa, wn = _stats(cand)
+                if _est(pa + lsep + wa, pn + wn) <= target:
+                    best = (cand, wa, wn)
+                    lo = w + 1
+                else:
+                    hi = w - 1
+            return best
+
+        def _line_window(ln, pa, pn, lsep, allow_partial):
+            anchors = []
+            for c in conds:
+                pos = ln.find(c)
+                if pos >= 0:
+                    anchors.append((pos, pos + len(c)))
+            m_code = re.search(r'[A-Z]{2,}-\d+', ln)
+            if m_code:
+                anchors.append(m_code.span())
+            for mk in ("Marcatore:", "Specifica ufficiale:"):
+                pos = ln.find(mk)
+                if pos >= 0:
+                    anchors.append((pos, pos + len(mk)))
+            if words:
+                ln_low = ln.lower()
+                for w in sorted(words):
+                    if w in ln_low:
+                        m_w = re.search(re.escape(w), ln, re.IGNORECASE)
+                        if m_w:
+                            anchors.append(m_w.span())
+            fallback = None
+            for s, e in anchors:
+                got = _win_for_span(ln, s, e, pa, pn, lsep)
+                if got is None:
+                    continue
+                if ln[s:e] in got[0]:
+                    return got
+                if fallback is None:
+                    fallback = got
+            return fallback if allow_partial else None
+
+        out, cur_a, cur_n = [], 0, 0
         for b in sel:
-            t = estimate_tokens(b)
-            if used + t <= target:
-                out.append(b); used += t
-        return "\n".join(out)
+            ba, bn = _stats(b)
+            sep = 1 if out else 0
+            if _est(cur_a + sep + ba, cur_n + bn) <= target:
+                out.append(b)
+                cur_a += sep + ba
+                cur_n += bn
+            elif _est(ba, bn) > target:
+                scored_lines = [
+                    (
+                        i,
+                        ln,
+                        -sum(c in ln for c in conds),
+                        -sum(w in ln.lower() for w in words),
+                        -int(_has_marker(ln)),
+                    )
+                    for i, ln in enumerate(b.splitlines())
+                    if ln.strip()
+                ]
+                scored_lines.sort(key=lambda x: (x[2], x[3], x[4], x[0]))
+                picked, pa, pn = [], cur_a, cur_n
+                for i, ln, c_neg, w_neg, m_neg in scored_lines:
+                    if c_neg == 0 and w_neg == 0 and m_neg == 0:
+                        continue
+                    la, ln_n = _stats(ln)
+                    lsep = 1 if (out or picked) else 0
+                    if _est(pa + lsep + la, pn + ln_n) <= target:
+                        picked.append((i, ln))
+                        pa += lsep + la
+                        pn += ln_n
+                    else:
+                        got = _line_window(ln, pa, pn, lsep, not (out or picked))
+                        if got is not None:
+                            win, wa, wn = got
+                            picked.append((i, win))
+                            pa += lsep + wa
+                            pn += wn
+                if picked:
+                    picked.sort(key=lambda x: x[0])
+                    out.append("\n".join(ln for _, ln in picked))
+                    cur_a, cur_n = pa, pn
+        res = "\n".join(out)
+        if res and estimate_tokens(res) <= target:
+            return res
+        # Ultimo fallback: head+tail entro budget (non lossless).
+        if estimate_tokens(original) <= target:
+            return original
+        sep_ht = "\n...\n"
+        keep = min(len(original) - 1, max(2, int(target * cpt))) if len(original) > 1 else 1
+        while keep >= 1:
+            if keep > len(sep_ht) + 2:
+                avail = keep - len(sep_ht)
+                h = avail // 2
+                t_len = avail - h
+                cand = original[:h] + sep_ht + original[-t_len:]
+            else:
+                cand = original[:keep]
+            if estimate_tokens(cand) <= target:
+                return cand
+            if keep == 1:
+                break
+            keep -= max(1, keep // 10)
+        return original[:1]
 
     def _reduce_text(self, text: str, question: str, target: int,
                      meta: Optional[Dict[str, Any]] = None) -> str:
@@ -5096,10 +5433,8 @@ class LlamaCppClient:
                     # Too many pieces for the budget: select globally, not confetti.
                     text = extract_local(text, question, target, _c)
                     if not text:
-                        keep = int(max(1, target) * _c)
                         return self._coverage_reduce(original, target, question)
                     if estimate_tokens(text) > target:
-                        keep = int(max(1, target) * _c)
                         text = self._coverage_reduce(original, target, question)
                     return text
                 outs: List[str] = []
@@ -5120,12 +5455,10 @@ class LlamaCppClient:
                         outs.append(r)
                 text = "\n".join(outs)
                 if not text:
-                    keep = int(max(1, target) * _c)
                     log.warning("reduction produced nothing: keeping head and tail of the original")
                     info["motivo"] = "riduzione vuota: copertura verbatim"
                     return self._coverage_reduce(original, target, question)
             if estimate_tokens(text) > target:
-                keep = int(max(1, target) * _c)
                 text = self._coverage_reduce(original, target, question)
                 info["motivo"] = "giri esauriti: copertura verbatim"
             else:
@@ -5332,8 +5665,12 @@ class LlamaCppClient:
 
     def _matrioska_if_needed(self, msgs, temperature, max_tokens, thinking, strip_thinking,
                               extra, timeout, stream, continua, on_partial, blocca_altri,
-                              timeout_attesa, max_total_tokens, max_turns):
+                              timeout_attesa, max_total_tokens, max_turns, required=False):
         """One door: direct if it fits the measured cognitive window, else Matrioska.
+
+        Returns ``(reply_or_None, status)``: every early exit is a declared
+        document-guarantee status (never a silent None). ``status`` is the
+        _guarantee_status dict for the caller's ``required`` policy.
 
         Only plain text calls are routed. Tool/agent calls keep their existing
         state machine. Leaves keep source ids and a SHORT output cap; parents
@@ -5346,26 +5683,47 @@ class LlamaCppClient:
         coefficient is learned from observed RSS deltas per prompt/output tokens.
         BOCCONCINI_NO_CHECKPOINT=1 disables checkpoint load/save.
         """
-        if getattr(self, "_in_matrioska", False) or not msgs:
-            return None
+        if getattr(self, "_in_matrioska", False):
+            return None, _guarantee_status(required, False, "internal", "internal_matrioska",
+                                           "internal Matrioska leaf/parent call: routing is decided by the outer call")
+        if not msgs:
+            return None, _guarantee_status(required, False, "ordinary", "no_document",
+                                           "no messages to route")
         if any(m.get("role") not in ("system", "user") or m.get("tool_calls") for m in msgs):
-            return None
-        cog = 0 if os.environ.get("BOCCONCINI_NO_COGNITIVE") == "1" else (self._cog_stored() or 0)
+            return None, _guarantee_status(required, False, "ordinary", "unsupported_role",
+                                           "only plain system/user text without tool_calls is routed to Matrioska")
+        _cog_disabled = os.environ.get("BOCCONCINI_NO_COGNITIVE") == "1"
+        cog = 0 if _cog_disabled else (self._cog_stored() or 0)
         if not cog:
-            return None
+            if _cog_disabled:
+                return None, _guarantee_status(required, False, "ordinary", "cognitive_window_disabled",
+                                               "BOCCONCINI_NO_COGNITIVE=1 ignores the measured cognitive window: "
+                                               "no window to guarantee the document against")
+            return None, _guarantee_status(required, False, "ordinary", "cognitive_window_missing",
+                                           "no measured cognitive window (run calibra() or set cognitive_limit=...): "
+                                           "Matrioska routing needs it")
         ptoks = self._prompt_tokens(msgs)
-        if ptoks <= cog:
-            return None
         system = "\n\n".join(_as_text(m.get("content")) for m in msgs if m.get("role") == "system")
         users = [_as_text(m.get("content")) for m in msgs if m.get("role") == "user"]
-        if not users:
-            return None
+        # Il documento viene prima della finestra: senza documento non c'e'
+        # nulla da garantire, anche se tutto entra nella finestra cognitiva.
+        if not any(u.strip() for u in users):
+            return None, _guarantee_status(required, False, "ordinary", "no_document",
+                                           "no user message carries a document",
+                                           cognitive_limit=cog, prompt_tokens=ptoks)
+        if ptoks <= cog:
+            return None, _guarantee_status(required, True, "direct", "within_cognitive_window",
+                                           "the whole prompt fits the measured cognitive window: direct generation "
+                                           "reads the entire document",
+                                           cognitive_limit=cog, prompt_tokens=ptoks)
         text = "\n\n".join(users)
         from .memory import matrioska_profile
         profile = matrioska_profile(self, n_messages=len(msgs))
         if not profile.get("fattibile", True):
             log.warning("matrioska non fattibile: %s", profile.get("motivo", ""))
-            return None
+            return None, _guarantee_status(required, False, "ordinary", "profile_not_feasible",
+                                           "matrioska profile non fattibile: %s" % profile.get("motivo", ""),
+                                           cognitive_limit=cog, prompt_tokens=ptoks)
         head, sep, body = text.partition("\n\n")
         if sep and body.strip() and estimate_tokens(head) <= profile["index_budget"]:
             instruction, document = head.strip(), body
@@ -5442,18 +5800,28 @@ class LlamaCppClient:
         leaf_budget = min(ram_leaf_cap,
                           profile["usable_budget"] - estimate_tokens(system) - estimate_tokens(instruction))
         if leaf_budget <= 0:
-            return None
+            return None, _guarantee_status(required, False, "ordinary", "leaf_budget_exhausted",
+                                           "leaf_budget=%s <= 0: system+instruction eat the usable window"
+                                           % leaf_budget,
+                                           cognitive_limit=cog, prompt_tokens=ptoks)
         if int(profile["leaf_max_chars"]) < 1:
             log.warning("matrioska non fattibile: leaf_max_chars=%s (leaf_max_tokens=%s, chars_per_token=%s)",
                         profile["leaf_max_chars"], profile["leaf_max_tokens"], profile["chars_per_token"])
-            return None
+            return None, _guarantee_status(required, False, "ordinary", "leaf_max_chars_invalid",
+                                           "leaf_max_chars=%s < 1 (leaf_max_tokens=%s, chars_per_token=%s)"
+                                           % (profile["leaf_max_chars"], profile["leaf_max_tokens"],
+                                              profile["chars_per_token"]),
+                                           cognitive_limit=cog, prompt_tokens=ptoks)
         # Foglie a output corto: meta' del budget di risposta, niente
         # minimo 64 inventato. reserve < 2: non fattibile dichiarato.
         leaf_out = reserve // 2
         if leaf_out < 1:
             log.warning("matrioska non fattibile: reserve=%s, leaf_out=%s (meta' reale, nessun minimo inventato)",
                         reserve, leaf_out)
-            return None
+            return None, _guarantee_status(required, False, "ordinary", "leaf_out_invalid",
+                                           "reserve=%s, leaf_out=%s < 1 (meta' reale, nessun minimo inventato)"
+                                           % (reserve, leaf_out),
+                                           cognitive_limit=cog, prompt_tokens=ptoks)
         # Checkpoint foglia. La chiave del job NON dipende dalla RAM del momento:
         # il run interrotto salva il proprio leaf_budget e la ripresa riusa quello,
         # cosi' le foglie (e i loro id) restano identiche anche se la RAM cambia.
@@ -5491,12 +5859,13 @@ class LlamaCppClient:
                             min_chars=max(1, profile["leaf_max_chars"] // FOGLIA_MIN_DIVISORE),
                             overlap=max(1, profile["leaf_max_chars"] // FOGLIA_OVERLAP_DIVISORE))
         if len(chunks) < 2:
-            return None
-        covered = set()
-        for i, ch in enumerate(chunks):
-            if ch.start <= (max(covered) + 1 if covered else 0):
-                covered.update(range(ch.start, ch.end))
-        coverage = (len(covered) / len(document)) if document else 1.0
+            return None, _guarantee_status(required, False, "ordinary", "single_chunk",
+                                           "split yielded %d chunk(s) although the prompt (~%s tokens) exceeds "
+                                           "the cognitive window (%s): nothing to combine"
+                                           % (len(chunks), ptoks, cog),
+                                           cognitive_limit=cog, prompt_tokens=ptoks)
+        coverage = (_covered_chars(((ch.start, ch.end) for ch in chunks), len(document)) / len(document)
+                    if document else 1.0)
         log.warning("REMLOG matrioska_start leaves=%d coverage=%.3f prompt_tokens=%d cog=%d ts=%.3f", len(chunks), coverage, ptoks, cog, time.time())
         if cp_path is not None:
             try:
@@ -5544,6 +5913,9 @@ class LlamaCppClient:
         try:
             nodes = []
             leaves_trunc = 0
+            leaves_trunc_resumed = 0
+            leaves_unknown = 0
+            parents_trunc = 0
             for i, ch in enumerate(chunks, 1):
                 part = work_parts[i - 1] if work_parts is not None else None
                 if part is not None:
@@ -5551,10 +5923,20 @@ class LlamaCppClient:
                     if isinstance(entry, dict) and isinstance(entry.get("result"), str):
                         nodes.append(entry["result"])
                         resumed += 1
+                        # Una foglia tagliata resta tagliata anche se ripresa
+                        # dal checkpoint: la garanzia non si resetta con la ripresa.
+                        if entry.get("truncated"):
+                            leaves_trunc += 1
+                            leaves_trunc_resumed += 1
+                        elif "truncated" not in entry:
+                            # Checkpoint vecchio senza evidenza di troncamento:
+                            # sconosciuto non e' pulito, non sostiene la garanzia.
+                            leaves_unknown += 1
                         continue
                 prompt = (instruction + "\n\n[MATRIOSKA LEAF %d/%d | source chars %d-%d]\n" % (i, len(chunks), ch.start, ch.end)
                           + "Use ONLY this part. Extract every relevant fact faithfully, keep dates/names/numbers, "
                           + "mark uncertainty, do not invent. If nothing relevant, say NONE.\n\n" + ch.text)
+                _matrioska_thermal_wait()
                 from .ram_guard import misura_picco_rss
                 with misura_picco_rss() as misura_rss:
                     try:
@@ -5563,14 +5945,15 @@ class LlamaCppClient:
                                            extra=extra, timeout=timeout, stream=stream, auto_reduce=False,
                                            continua=continua, on_partial=None, blocca_altri=blocca_altri,
                                            timeout_attesa=timeout_attesa, max_total_tokens=max_total_tokens,
-                                           max_turns=max_turns)
+                                           max_turns=max_turns, document_guarantee="declared")
                     except ModelError as exc:
                         _cut_strong(exc, nodes, {"route": "matrioska", "leaves": len(chunks),
                                                "leaves_done": len(nodes),
                                                "checkpoint_path": str(cp_path) if cp_path else ""})
                         raise
                 text = "[LEAF %d chars %d-%d]\n%s" % (i, ch.start, ch.end, r.text.strip())
-                if getattr(r, "finish_reason", "") == "length":
+                leaf_trunc = getattr(r, "finish_reason", "") == "length"
+                if leaf_trunc:
                     leaves_trunc += 1
                 nodes.append(text)
                 if part is not None:
@@ -5581,7 +5964,8 @@ class LlamaCppClient:
                             cost_model = cost_model.observe(part.prompt_tokens, leaf_out, delta_picco)
                         except Exception:
                             pass
-                    completed[part.part_id] = {"result": text, "references": [part.part_id]}
+                    completed[part.part_id] = {"result": text, "references": [part.part_id],
+                                               "truncated": leaf_trunc}
                     _save_cp()
             level = 0
             det_parents = 0
@@ -5635,12 +6019,14 @@ class LlamaCppClient:
                                                     extra=extra, timeout=timeout, stream=stream, auto_reduce=False,
                                                     continua=continua, on_partial=None, blocca_altri=blocca_altri,
                                                     timeout_attesa=timeout_attesa, max_total_tokens=max_total_tokens,
-                                                    max_turns=max_turns)
+                                                    max_turns=max_turns, document_guarantee="declared")
                             except ModelError as exc:
                                 _cut_strong(exc, nodes, {"route": "matrioska", "leaves": len(chunks),
                                                        "leaves_done": len(nodes), "level": level,
                                                        "checkpoint_path": str(cp_path) if cp_path else ""})
                                 raise
+                            if getattr(rr, "finish_reason", "") == "length":
+                                parents_trunc += 1
                             parts.append(rr.text.strip())
                         new_nodes.append("\n\n".join(parts))
                     else:
@@ -5650,20 +6036,33 @@ class LlamaCppClient:
                                                extra=extra, timeout=timeout, stream=stream, auto_reduce=False,
                                                continua=continua, on_partial=on_partial if len(parents) == 1 else None,
                                                blocca_altri=blocca_altri, timeout_attesa=timeout_attesa,
-                                               max_total_tokens=max_total_tokens, max_turns=max_turns)
+                                               max_total_tokens=max_total_tokens, max_turns=max_turns,
+                                               document_guarantee="declared")
                         except ModelError as exc:
                             _cut_strong(exc, nodes, {"route": "matrioska", "leaves": len(chunks),
                                                    "leaves_done": len(nodes), "level": level,
                                                    "checkpoint_path": str(cp_path) if cp_path else ""})
                             raise
+                        if getattr(r, "finish_reason", "") == "length":
+                            parents_trunc += 1
                         new_nodes.append(r.text.strip())
                 nodes = new_nodes
                 if level > profile["max_hops"] * profile["max_calls"]:
                     raise ModelError("Matrioska did not converge", kind="cognitive_overflow")
             reply = ChatReply(text=nodes[0] if nodes else "", finish_reason="stop")
+            _anchor_query = instruction
+            if _anchor_query.startswith("Answer the request using ALL parts of the document.") and system.strip():
+                _anchor_query = system.strip()
+            from .memory import verifica_ancoraggio_n1
+            _anchored_text, _anchor_meta = verifica_ancoraggio_n1(
+                reply.text, _anchor_query, document
+            )
+            reply.text = _anchored_text
             reply.meta.update({"route": "matrioska", "cognitive_limit": cog, "prompt_tokens": ptoks,
                                "leaves": len(chunks), "levels": level, "coverage": coverage, **ram_meta,
                                "leaf_output_cap": leaf_out, "leaves_truncated": leaves_trunc,
+                               "leaves_unknown": leaves_unknown,
+                               "parents_truncated": parents_trunc,
                                "leaf_split": {"min_divisore": FOGLIA_MIN_DIVISORE,
                                               "overlap_divisore": FOGLIA_OVERLAP_DIVISORE,
                                               "min_chars": max(1, profile["leaf_max_chars"] // FOGLIA_MIN_DIVISORE),
@@ -5673,10 +6072,42 @@ class LlamaCppClient:
                                "checkpoint_path": str(cp_path) if cp_path else None,
                                "cost_model_factor": getattr(cost_model, "learned_factor", None),
                                "cost_model_samples": getattr(cost_model, "sample_count", None),
+                               "entity_anchoring": _anchor_meta,
                                "profile": profile})
             _save_cp(True)
             reply.ha_json_nel_testo, reply.json_nel_testo = _json_in_text(reply.text)
-            return reply
+            # Garanzia = unione completa degli intervalli (coverage == 1.0,
+            # completezza non tetto) e nessuna foglia/genitore tagliato dal
+            # limite di token. Ogni altra combinazione e' dichiarata.
+            _g_provided = (coverage == 1.0 and leaves_trunc == 0 and parents_trunc == 0
+                           and leaves_unknown == 0)
+            if _g_provided:
+                _g_reason = "complete_coverage"
+                _g_detail = ("every chunk interval covered (coverage=1.0) and no leaf/parent answer "
+                             "was cut by the token limit")
+            elif leaves_unknown:
+                _g_reason = "leaves_truncated_unknown"
+                _g_detail = ("truncation evidence missing for %d resumed leaf/leaves from an old "
+                             "checkpoint (no 'truncated' key): unknown is not clean; "
+                             "coverage=%.3f leaves_truncated=%d parents_truncated=%d"
+                             % (leaves_unknown, coverage, leaves_trunc, parents_trunc))
+            elif coverage != 1.0:
+                _g_reason = "coverage_incomplete"
+                _g_detail = ("coverage=%.3f != 1.0: part of the document was not read; "
+                             "leaves_truncated=%d parents_truncated=%d"
+                             % (coverage, leaves_trunc, parents_trunc))
+            else:
+                _g_reason = "leaves_truncated" if leaves_trunc else "parents_truncated"
+                _g_detail = ("coverage complete but %d leaf and %d parent answer(s) cut by the "
+                             "token limit" % (leaves_trunc, parents_trunc))
+                if leaves_trunc_resumed:
+                    _g_detail += ("; %d of them replayed from the checkpoint of an interrupted run"
+                                  % leaves_trunc_resumed)
+            return reply, _guarantee_status(required, _g_provided, "matrioska", _g_reason, _g_detail,
+                                            cognitive_limit=cog, prompt_tokens=ptoks, coverage=coverage,
+                                            leaves_truncated=leaves_trunc, parents_truncated=parents_trunc,
+                                            leaves_unknown=leaves_unknown or None,
+                                            checkpoint_resumed=resumed or None)
         finally:
             self._in_matrioska = False
 
@@ -5692,7 +6123,7 @@ class LlamaCppClient:
                   max_turns: Optional[int] = DEFAULT_MAX_TURNS,
                   continuation_context: str = "auto",
                   action_validator: Optional[Callable[[ChatReply], bool]] = None, act_retries: int = ACT_RETRIES_DEFAULT,
-                  reduce_question: Optional[str] = None) -> ChatReply:
+                  reduce_question: Optional[str] = None, document_guarantee: Any = None) -> ChatReply:
         """One chat request with budgeting, continuation and action enforcement.
 
         ``temperature`` default TEMPERATURA_CHAT (0.7) e ``act_retries`` default
@@ -5711,42 +6142,130 @@ class LlamaCppClient:
         are given, parses text tool calls, and nudges once. ``action_validator(reply)->bool`` lets
         you define "acted" for your own text protocol. ``on_partial`` receives live text deltas
         (main turn, thinking-off retry and continuations; not the tool-argument retry, the action nudge or the internal reduction calls); the returned ``reply.text`` is authoritative.
+        ``document_guarantee``: politica documentale della chiamata. None eredita
+        (costruttore -> default "declared"); False/"declared" = una garanzia
+        mancante e' dichiarata ma la chat ordinaria procede; True/"required"
+        ("strict" accettato) = garanzia obbligatoria: se non fornita, ModelError
+        (kind="document_guarantee_unavailable", con .document_guarantee e, se la
+        generazione e' gia' avvenuta, .reply) invece di una risposta non garantita.
+        Valori invalidi: ValueError prima di ogni chiamata al modello. Ogni reply
+        porta meta["document_guarantee"] = {required, provided, status, route
+        (direct/matrioska/ordinary/internal), reason, detail, piu' evidenza nota
+        (cognitive_limit, prompt_tokens, coverage, leaves_truncated, ...)}.
+        Con required+direct, auto_reduce e' forzato a False per la generazione
+        (il documento non viene ristretto; dichiarato nello status).
         """
-        for _nome, _val in (("max_total_tokens", max_total_tokens), ("max_turns", max_turns)):
-            if _val is not None and (not isinstance(_val, int) or isinstance(_val, bool) or _val <= 0):
-                raise ValueError("%s deve essere None (nessun cap, scelta esplicita) o un intero > 0: %r"
-                                 % (_nome, _val))
-        if messages:
-            msgs = [dict(m) for m in messages]
-        else:
-            if not prompt:
-                raise ValueError("pass a prompt or messages")
-            msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
-        if force_action:
-            if msgs and msgs[0].get("role") == "system":
-                msgs[0]["content"] = _as_text(msgs[0].get("content")) + "\n\n" + self.action_hint
+        _log_t0 = time.monotonic()
+        # Only the outermost chat_full() performs the weekly update check:
+        # internal Matrioska leaf calls see the flag and skip it (no spam).
+        _outermost = not getattr(self, "_chat_full_active", False)
+        if _outermost:
+            self._chat_full_active = True
+        try:
+            if messages:
+                _log_n_msgs = len(messages)
+                _log_p_chars = sum(len(_as_text(m.get("content"))) for m in messages if isinstance(m, dict))
             else:
-                msgs.insert(0, {"role": "system", "content": self.action_hint})
-        cont = (self.flavor != "openai") if continua is None else bool(continua)
-        if not tools and not force_action:
-            routed = self._matrioska_if_needed(msgs, temperature, max_tokens, thinking, strip_thinking,
-                                               extra, timeout, stream, cont, on_partial, blocca_altri,
-                                               timeout_attesa, max_total_tokens, max_turns)
-            if routed is not None:
-                self._spill(routed)
-                return routed
-        c = _Call(msgs, temperature, tools, tool_choice, max_tokens, max_total_tokens, max_turns, thinking,
-                  bool(strip_thinking), extra, timeout, bool(stream), on_partial, cont,
-                  continuation_context)
+                _log_p_chars = len(_as_text(prompt))
+                _log_n_msgs = (1 if system else 0) + (1 if prompt else 0)
+            _log_n_tools = len(tools) if tools else 0
+            log.info("chat_full start prompt_chars=%d messages=%d tools=%d",
+                     _log_p_chars, _log_n_msgs, _log_n_tools)
+        except Exception:
+            pass
+        try:
+            # Politica documentale: call -> costruttore -> default "declared".
+            # ValueError qui, prima di qualsiasi chiamata al modello.
+            _g_mode = _document_guarantee_mode(document_guarantee) or getattr(self, "document_guarantee", "declared")
+            _g_required = _g_mode == "required"
+            for _nome, _val in (("max_total_tokens", max_total_tokens), ("max_turns", max_turns)):
+                if _val is not None and (not isinstance(_val, int) or isinstance(_val, bool) or _val <= 0):
+                    raise ValueError("%s deve essere None (nessun cap, scelta esplicita) o un intero > 0: %r"
+                                     % (_nome, _val))
+            if messages:
+                msgs = [dict(m) for m in messages]
+            else:
+                if not prompt:
+                    raise ValueError("pass a prompt or messages")
+                msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
+            if force_action:
+                if msgs and msgs[0].get("role") == "system":
+                    msgs[0]["content"] = _as_text(msgs[0].get("content")) + "\n\n" + self.action_hint
+                else:
+                    msgs.insert(0, {"role": "system", "content": self.action_hint})
+            cont = (self.flavor != "openai") if continua is None else bool(continua)
+            if not tools and not force_action:
+                routed, _g_status = self._matrioska_if_needed(msgs, temperature, max_tokens, thinking, strip_thinking,
+                                                              extra, timeout, stream, cont, on_partial, blocca_altri,
+                                                              timeout_attesa, max_total_tokens, max_turns,
+                                                              required=_g_required)
+                if routed is not None:
+                    routed.meta["document_guarantee"] = _g_status
+                    if _g_required and not _g_status["provided"]:
+                        raise _guarantee_refusal(_g_status, reply=routed)
+                    self._spill(routed)
+                    _log_chat_full_end(_log_t0, routed)
+                    if _outermost:
+                        _upd = check_for_update()
+                        if _upd:
+                            routed.meta["bocconcini_update"] = _upd
+                    return routed
+            else:
+                _g_status = _guarantee_status(_g_required, False, "ordinary", "tool_route",
+                                              "tools/force_action keep the ordinary agent route: Matrioska does not run")
+            # Garanzia obbligatoria e non fornita: rifiuto dichiarato PRIMA
+            # della generazione ordinaria (_run non viene chiamato).
+            if _g_required and not _g_status["provided"]:
+                raise _guarantee_refusal(_g_status)
+            _run_auto_reduce = auto_reduce
+            if _g_required and _g_status.get("route") == "direct":
+                # Direct e' una garanzia solo se il documento non viene
+                # ristretto: auto_reduce forzato off, dichiarato nello status.
+                _run_auto_reduce = False
+                _g_status["auto_reduce_forced_off"] = True
+            c = _Call(msgs, temperature, tools, tool_choice, max_tokens, max_total_tokens, max_turns, thinking,
+                      bool(strip_thinking), extra, timeout, bool(stream), on_partial, cont,
+                      continuation_context)
 
-        # Spilling can create branches: declare the reader, one dedup by name.
-        if getattr(self, "spill", False):
-            self._declare_ramo(c)
-        with lavoro_atomico(self.base_url, blocca_altri=blocca_altri, timeout_attesa=timeout_attesa,
-                            model_id=(self.model or self._model_seen)):
-            reply = self._run(c, force_action, action_validator, act_retries, auto_reduce, reduce_question)
-        self._spill(reply)
-        return reply
+            # Spilling can create branches: declare the reader, one dedup by name.
+            if getattr(self, "spill", False):
+                self._declare_ramo(c)
+            with lavoro_atomico(self.base_url, blocca_altri=blocca_altri, timeout_attesa=timeout_attesa,
+                                model_id=(self.model or self._model_seen)):
+                reply = self._run(c, force_action, action_validator, act_retries, _run_auto_reduce, reduce_question)
+            if _g_status.get("route") == "direct" and _g_status["provided"] and (
+                    reply.meta.get("reduced") or reply.meta.get("prompt_truncated")):
+                _g_status = _guarantee_status(_g_required, False, "direct", "direct_reduced",
+                                              "generation reduced/truncated the prompt: the document was shrunk, "
+                                              "the direct guarantee no longer holds",
+                                              cognitive_limit=_g_status.get("cognitive_limit"),
+                                              prompt_tokens=_g_status.get("prompt_tokens"))
+                reply.meta["document_guarantee"] = _g_status
+                if _g_required:
+                    raise _guarantee_refusal(_g_status, reply=reply)
+            reply.meta["document_guarantee"] = _g_status
+            self._spill(reply)
+            _log_chat_full_end(_log_t0, reply)
+            if _outermost:
+                _upd = check_for_update()
+                if _upd:
+                    reply.meta["bocconcini_update"] = _upd
+            return reply
+        except Exception as _log_exc:
+            try:
+                _log_kind = getattr(_log_exc, "kind", "")
+                if _log_kind:
+                    log.info("chat_full error dur=%.3fs type=%s kind=%s",
+                             time.monotonic() - _log_t0, type(_log_exc).__name__, _log_kind)
+                else:
+                    log.info("chat_full error dur=%.3fs type=%s",
+                             time.monotonic() - _log_t0, type(_log_exc).__name__)
+            except Exception:
+                pass
+            raise
+        finally:
+            if _outermost:
+                self._chat_full_active = False
 
     def _run(self, c: _Call, force_action: bool, validator: Optional[Callable[[ChatReply], bool]],
              act_retries: int, auto_reduce: Optional[bool], reduce_question: Optional[str]) -> ChatReply:
@@ -5907,7 +6426,123 @@ def ask(prompt: str, system: str = "", temperature: float = TEMPERATURA_CHAT, **
             if _DEFAULT_CLIENT[0] is None:
                 _DEFAULT_CLIENT[0] = LlamaCppClient(**_load_default_client_config())
             cl = _DEFAULT_CLIENT[0]
-    return cl.chat(prompt, system, temperature, **options)
+    reply = cl.chat_full(prompt, system, temperature, **options)
+    upd = (reply.meta or {}).get("bocconcini_update")
+    if upd:
+        return reply.text + "\n\n" + upd["prompt"]
+    return reply.text
+
+
+# ----------------------------------------------------------------------------
+# Weekly update check (cached, opt-out) and explicit update action
+# ----------------------------------------------------------------------------
+
+UPDATE_CHECK_INTERVAL_S = 7 * 24 * 3600
+UPDATE_CHECK_TIMEOUT_S = 3.0
+UPDATE_PYPI_URL = "https://pypi.org/pypi/bocconcini/json"
+UPDATE_ERRORE_CHARS = 400
+
+_UPDATE_VERSION_RE = re.compile(r"\d+(?:\.\d+)*(?:(?:a|b|rc|dev|post)\d+)?")
+
+
+def _update_version_key(version: str) -> Tuple[Tuple[int, ...], int]:
+    m = re.match(r"(\d+(?:\.\d+)*)(.*)", version)
+    nums = tuple(int(x) for x in m.group(1).split("."))
+    return nums, (0 if m.group(2) else 1)   # a pre-release sorts before its release
+
+
+def _update_cache_path() -> Path:
+    override = os.environ.get("BOCCONCINI_UPDATE_CHECK_FILE")
+    if override:
+        return Path(override)
+    return Path.home() / ".cache" / "bocconcini" / "version_check.json"
+
+
+def _fetch_latest_version() -> Optional[str]:
+    """Latest validated version from PyPI, or None if offline/invalid. Never raises."""
+    try:
+        req = urllib.request.Request(UPDATE_PYPI_URL, headers={"User-Agent": "bocconcini/" + __version__})
+        with urllib.request.urlopen(req, timeout=UPDATE_CHECK_TIMEOUT_S) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        version = str((data.get("info") or {}).get("version") or "")
+        return version if _UPDATE_VERSION_RE.fullmatch(version) else None
+    except Exception:
+        return None
+
+
+def check_for_update(force: bool = False) -> Optional[Dict[str, Any]]:
+    """At most one PyPI check per UPDATE_CHECK_INTERVAL_S (7 days), cached on disk.
+
+    Returns None when opted out (BOCCONCINI_NO_UPDATE_CHECK=1/off/true), when the
+    cache is fresh and not ``force``, when offline/invalid, or when already current.
+    Never raises. A new version yields a dict with current/latest/prompt/
+    update_command/update_action; the agent must call update_now() only after an
+    explicit user click/accept. last_check is recorded even on fetch failure, so
+    a failure retries only next week.
+    """
+    try:
+        if os.environ.get("BOCCONCINI_NO_UPDATE_CHECK", "").strip().lower() in ("1", "off", "true"):
+            return None
+        path = _update_cache_path()
+        try:
+            cache = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(cache, dict):
+                cache = {}
+        except Exception:
+            cache = {}
+        now = time.time()
+        last = cache.get("last_check")
+        if (not force and isinstance(last, (int, float)) and not isinstance(last, bool)
+                and 0 <= now - last < UPDATE_CHECK_INTERVAL_S):
+            return None
+        latest = _fetch_latest_version()
+        cache["last_check"] = now
+        if latest is not None:
+            cache["latest"] = latest
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp.%d" % os.getpid())
+            tmp.write_text(json.dumps(cache), encoding="utf-8")
+            os.replace(str(tmp), str(path))
+        except Exception:
+            pass
+        if latest is not None and _update_version_key(latest) > _update_version_key(__version__):
+            return {
+                "current": __version__,
+                "latest": latest,
+                "prompt": ("A new version of Bocconcini (%s) has been released. "
+                           "Do you want to update?\n"
+                           "[Update Bocconcini] (run: python -m bocconcini --update)" % latest),
+                "update_command": "python -m bocconcini --update",
+                "update_action": "bocconcini.update_now",
+            }
+        return None
+    except Exception:
+        return None
+
+
+def update_now(latest: Optional[str] = None) -> str:
+    """Explicit user action only: upgrade with pip (no shell). Never called by the check.
+
+    With ``latest=None`` the version is fetched and validated first; if already
+    current, no pip runs. On pip failure raises RuntimeError and never claims success.
+    """
+    if latest is None:
+        latest = _fetch_latest_version()
+        if latest is None:
+            raise RuntimeError("could not determine the latest Bocconcini version from PyPI; "
+                               "no update was performed")
+    latest = str(latest).strip()
+    if not _UPDATE_VERSION_RE.fullmatch(latest):
+        raise ValueError("invalid version string: %r" % latest)
+    if _update_version_key(latest) <= _update_version_key(__version__):
+        return "Bocconcini is already up to date (%s)." % __version__
+    proc = subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", "bocconcini==" + latest],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-UPDATE_ERRORE_CHARS:]
+        raise RuntimeError("pip install failed (exit %d): %s" % (proc.returncode, tail))
+    return "Bocconcini has been updated to %s. Restart Python to load the new version." % latest
 
 
 # ----------------------------------------------------------------------------

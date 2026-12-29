@@ -144,17 +144,6 @@ provenance, and configurable — never disguised as measurements. When a
 needed measurement is missing, bocconcini says so (declared infeasible or
 declared fallback) instead of inventing a budget.
 
-**Where the adaptive limits live:** there is no separate `limits.py`
-module to import — by design. The adaptive-limits logic is integrated
-in the modules that use it: `finestra_utilizzabile()` and `plan_budget()`
-in `bocconcini/client.py` (also exported as `bocconcini.finestra_utilizzabile`
-and `bocconcini.plan_budget`), `matrioska_profile()` in
-`bocconcini/memory.py` (exported as `bocconcini.matrioska_profile`), and
-the RAM snapshot / granted-quota readers in `bocconcini/ram_guard.py`
-(`bocconcini.read_memory_snapshot`, `bocconcini.ram_guard.read_granted_memory`).
-If you download bocconcini looking for a `limits.py` file, you will not
-find one, and nothing is missing: the limits are already inside.
-
 ## Talking to a model — one way in, one way out
 
 bocconcini has **one entry point** and **one exit point**. Learn these two
@@ -247,10 +236,12 @@ navigation is exploratory: its last live measure on large documents was
 ## The other pieces, briefly
 
 - **Chunking that respects structure** — `split_text` / `iter_chunks`
-  split text, Python and JSON without ever cutting inside a string, a
-  docstring or a parenthesised expression. A single indivisible Python
-  unit larger than the limit stays whole — a slightly bigger chunk,
-  declared `oversize` in metadata, never corrupted code. Chunks carry
+  split text, Python and JSON, preferring logical boundaries. Since
+  5.0.8 the limit is respected even for a single indivisible Python
+  unit larger than the limit: logical boundaries within the limit are
+  preferred, otherwise the unit is sub-split at text boundaries or
+  whitespace, or hard-cut within the limit — all content is preserved
+  (concatenating the chunks rebuilds the original). Chunks carry
   their exact position in the source.
 - **Calibration profile** — only a passed probe is stored, with no
   expiry: it is a property of your model and configuration, not of the
@@ -287,9 +278,9 @@ other configurations are exactly what this project needs most.
 ## Tests
 
 ```bash
-python tests/test_bocconcini.py      # 31/31
-python tests/test_regressioni.py     # 12/12
-python tests/test_sintesi_ab.py      # 25/25
+python tests/test_bocconcini.py
+python tests/test_regressioni.py
+python tests/test_sintesi_ab.py
 python tests/benchmark_tank.py --no-model   # scan only, milliseconds
 python tests/test_finestre_naturali.py      # 6/7: known lexical-mismatch
                                             # failure ("versione della
@@ -314,22 +305,82 @@ Italian edition: [README.it.md](README.it.md).
 
 - **r4mp** — tester report on very different hardware (124 GB host, Qwen 35B via llama.cpp, verified cognitive window of at least 45,104 tokens), found two bogus cached calibration windows caused by transport errors and a silent fit-guard skip, and contributed the fix with fake-server tests (PR #3).
 
-## What changed in 5.0.7
+- [John6666](https://huggingface.co/John6666) — first independent tester of the public kit (Hugging Face forum, 29 Dec 2026): full 10x run, 4/4 exact values plus a correct NOT FOUND, and three precise findings (weak anchoring check, trova_fatti missing a kPa value and a split date, empty field counted as missing_declared).
+- [nootxlm](https://huggingface.co/nootxlm) (1OF1 · Agent Embassy) — second independent tester, first on an ordinary home PC (16 GB RAM, Ministral 3 8B): 10x run, 4/4 exact values plus a declared NOT FOUND, independently confirming the trova_fatti scan misses.
 
-- Removed the separate `bocconcini/limits.py` module added in 5.0.6.
-  It was only a re-export facade — extra weight. The adaptive limits
-  were, and remain, integrated in `client.py` / `memory.py` /
-  `ram_guard.py`; see "Where the adaptive limits live" above for the
-  public APIs. `import bocconcini.limits` failing is expected and
-  correct: there is no such module, and nothing is missing.
-- Module and package version aligned at 5.0.7.
+## What changed in 5.0.8
 
-## What changed in 5.0.6
-
-- Briefly added a `bocconcini.limits` re-export module; removed again
-  in 5.0.7 (see above). The adaptive-limits logic itself never moved:
-  it lives inside `client.py`/`memory.py`/`ram_guard.py`.
-- Module and package version aligned at 5.0.6.
+- **Stronger value–object–attribute anchoring.** BM25 finds the sentence,
+  then a relation check verifies negations, conditions, time references,
+  limit vs measurement, and examples. If the relation is not
+  demonstrated, the result is a declared NOT FOUND — a value with the
+  wrong owner is never silently accepted.
+- **`trova_fatti` scan: whole measurements and whole dates.**
+  `184.6 kPa` is now found as one measurement (extensible unit
+  registry: Pa/kPa/MPa/GPa, bar, Nm, km/h, m/s, °C/°F, %, kWh, mAh,
+  Ω, dB and spelled-out units; symbols are case-sensitive so prose is
+  not swallowed). Dates are a new `data` fact type, found whole:
+  `17 March 2031`, `March 17, 2031`, `3 gennaio 2030`, ISO and
+  numeric dates — no more `March` and `2031` as separate fragments.
+  Fragments contained inside a whole measurement/date are suppressed
+  and declared in `ultimo_trova_fatti`. Honest limit: an exotic unit
+  outside the declared registry is still missed; the registry is
+  extensible.
+- **Empty field is not NOT FOUND.** `ask_stepwise` is tri-state:
+  value found, `NOT FOUND` explicitly declared by the model, or
+  `MISSING_FIELD` when the model replies empty or with a label and no
+  field. The text renders `N<k>: MISSING_FIELD`, never a flat
+  NOT FOUND, and `meta["target_status"]` carries per-target status
+  with separate `missing_field_count` / `not_found_declared_count`.
+  Silence is no longer counted as declared absence; the state is
+  preserved across checkpoint resume.
+- **`document_guarantee` policy.** Default `"declared"`: every Matrioska
+  renunciation is declared in `reply.meta["document_guarantee"]`. Set it
+  to `True` / `"required"` and, if the document guarantee cannot be
+  provided, you get `ModelError(kind="document_guarantee_unavailable")`
+  instead of a silent fall back to ordinary chat. Settable on the
+  constructor and per call in `chat_full`.
+- **General checkpoint (`ram_guard`) tied to identity.** The checkpoint
+  is bound to the worker identity, execution parameters and
+  `output_tokens`: a different worker no longer silently reuses the
+  previous result. The intent is saved before the worker runs
+  (write-ahead) with an idempotency key: after an interruption there are
+  no silent duplicates; an uncertain resume is declared with
+  `CheckpointError`, reconcilable with `on_pending` or
+  `worker_idempotent=True`. True exactly-once for external effects
+  requires the worker's cooperation — that is declared, not promised.
+- **`ask_stepwise` checkpoint honesty.** Save errors are no longer
+  hidden (`meta["checkpoint_status"]`, warning in the log); a corrupted
+  checkpoint is declared and quarantined with its bytes preserved; the
+  checkpoint identity also covers model, client and configuration
+  (`client_id` can be declared); old checkpoints without identity are
+  declared a mismatch, never silently resumed.
+- **`_coverage_reduce`** no longer returns an empty context for non-empty
+  input; a reduction to budget stays declared, not "lossless".
+- **`_fit_batches`** no longer lets windows larger than the available
+  space through: they are sub-split within the space, nothing lost.
+- **The registry of already-extracted values and the locator hint now
+  really reach the prompt** (two `if False` branches used to block them).
+- **Gemini:** `extra_content.google.thought_signature` is preserved in
+  tool calls (streaming and non-streaming), so the next turn no longer
+  gets HTTP 400.
+- **Single log file `~/bocconcini.log`** (change or disable it with the
+  `BOCCONCINI_LOG_FILE` variable, `off`/`none`/`0` to disable):
+  start/end/error entries with numbers and duration, no content, no
+  secrets. Follow it live with `tail -f ~/bocconcini.log`.
+- **Temperature-aware pause before each Matrioska leaf**, based on the
+  phone's temperature (41 C → 1 s, 42 C → 2 s, formula
+  `max(0, int(temp)-40)`); a missing reading means no pause, never an
+  error.
+- **Weekly update check.** Once a week, if PyPI has a newer version,
+  `ask()` appends an English prompt asking whether to update. The update
+  starts ONLY on an explicit user action: `python -m bocconcini --update`
+  or `bocconcini.update_now()`. No automatic update. Opt out with
+  `BOCCONCINI_NO_UPDATE_CHECK=1`.
+- **Internal dead code removed.** One public door remains: `ask()` in,
+  `ChatReply` out; old scripts that entered through internal functions
+  no longer run.
+- Module and package version aligned at 5.0.8.
 
 ## What changed in 5.0.5
 

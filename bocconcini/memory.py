@@ -4,7 +4,7 @@ Standard library only. Python informs (structure, labels), the model decides
 (which branch to read). Nothing here calls a model or a server.
 """
 from __future__ import annotations
-import ast, hashlib, json, os, re, shutil, time, zipfile
+import ast, hashlib, json, logging, math, os, re, shutil, time, zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,8 +12,12 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from .client import (split_text, estimate_tokens, ModelError, _STRONG_ERROR_KINDS,
                      finestra_utilizzabile, CTX_MARGIN, OVERHEAD_MESSAGGIO_FALLBACK,
-                     TEMPERATURA_NAVIGA, TEMPERATURA_STEPWISE, _cpt)
+                     TEMPERATURA_NAVIGA, TEMPERATURA_STEPWISE, _cpt, __version__)
+
+log = logging.getLogger("bocconcini")
+
 __all__ = ["DocNode", "DocTree", "TreeError", "etichetta", "naviga", "albero_codice", "trova_fatti", "prepara_albero_ricco", "matrioska_profile", "prepare_matrioska_tree", "calibra_navigazione",
+           "verifica_ancoraggio_valore", "verifica_ancoraggio_n1", "ultimo_ancoraggio",
            "FATTI_TOKEN_PER_FATTO", "FATTO_MAX_CHAR", "FATTI_PARENT_FATTORE",
            "VISTA_BUDGET_TOKEN_DEFAULT", "VISTA_RIGA_LABEL_MIN", "VISTA_RISERVATO_CHAR", "VISTA_LABEL_UTILE_MIN",
            "ETICHETTA_SUMMARY_MAX", "ETICHETTA_LABEL_MAX", "ETICHETTA_NOMI_CODICE", "ETICHETTA_NUMERI", "ETICHETTA_TERMINI", "ETICHETTA_PAROLA_MIN_LETTERE",
@@ -242,6 +246,14 @@ TARGET_MODELLO_ITEM_MAX = 40     # item da modello: caratteri massimi
 TARGET_MODELLO_MAX_TOKENS = 60   # max_tokens della chiamata elenco al modello
 SCORE_PAROLA_MIN = 4             # parola minima della query nello score (6.11)
 
+# --- Politica dichiarata: ancoraggio entita-valore (zero dipendenze) --------
+# Doppio controllo deterministico: BM25 lessicale sulle frasi sorgente +
+# verifica stessa frase oggetto/attributo/valore. Soglie dichiarate, non misure.
+ANCHOR_BM25_K1 = 1.5
+ANCHOR_BM25_B = 0.75
+ANCHOR_BM25_MIN_IDF_COVERAGE = 0.60
+ANCHOR_BM25_MIN_RATIO_TOP = 0.50
+
 # Evidenza additiva dell'ultima operazione (ATTRIBUTO, non ritorno: le firme e
 # le chiavi esistenti non cambiano). Lettura: bocconcini.memory.ultimo_fatti ecc.
 ultimo_fatti: Dict[str, Any] = {}
@@ -261,6 +273,7 @@ ultimo_albero_codice: Dict[str, Any] = {
     "chiamate_omesse": 0, "chiamate_non_nodi": 0,
     "label_tagliate_char": 0, "docstring_tagliate_char": 0, "summary_tagliate_char": 0,
 }
+ultimo_ancoraggio: Dict[str, Any] = {}
 # Alias storici privati (valore unico nelle costanti STORAGE_* dichiarate).
 _MAX_BACKUPS = STORAGE_MAX_BACKUPS
 _DIARY_KEEP = STORAGE_DIARIO_RIGHE
@@ -1538,6 +1551,63 @@ def _filtra_chiama(roots: List[DocNode]) -> None:
 # linguistiche/formato, politica dichiarata non misura, valori storici
 # invariati. Le unita' di misura e le etichette (label) sono liste linguistiche
 # dichiarate, non tetti numerici.
+
+# Registri linguistici estensibili (liste dichiarate, non tetti numerici).
+# _UNITA_MISURA: simboli SI/comuni, case-sensitive (la prosa non viene
+# inghiottita: "5 cats" non e' una misura). _UNITA_MISURA_ESTESA: unita'
+# scritte per esteso, uniche ammesse case-insensitive. Il pattern "misura"
+# e' costruito dai registri, unita' piu' lunghe prime (kPa vince su Pa,
+# km/h su km, Nm su N).
+_UNITA_MISURA = (
+    "Pa", "kPa", "MPa", "GPa", "bar", "mbar", "Nm", "N", "J", "kJ",
+    "W", "kW", "MW", "V", "A", "Hz", "kHz", "MHz", "GHz",
+    "kg", "g", "mg", "t", "m", "km", "cm", "mm", "l", "ml",
+    "km/h", "m/s", "°C", "°F", "%", "TB", "GB", "MB", "KB",
+    "rpm", "psi", "atm", "cal", "kcal", "Wh", "kWh", "Ah", "mAh",
+    "Ω", "lm", "lux", "dB", "s", "ms", "min", "h",
+)
+_UNITA_MISURA_ESTESA = (
+    "terawatt", "gigawatt", "megawatt", "kilowatt", "watt",
+    "volt", "ampere", "ohm",
+)
+# Mesi EN+IT, forma piena e abbreviazioni comuni: registro estensibile.
+_MESI_DATA = (
+    "January", "February", "March", "April", "May", "June", "July",
+    "August", "September", "October", "November", "December",
+    "Jan", "Feb", "Mar", "Apr", "Jun", "Jul", "Aug", "Sep", "Sept",
+    "Oct", "Nov", "Dec",
+    "gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno",
+    "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre",
+    "gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set",
+    "ott", "nov", "dic",
+)
+
+def _alternativa_lunga(voci):
+    """Alternativa regex dalle voci dichiarate, piu' lunghe prime."""
+    return "|".join(re.escape(v) for v in sorted(set(voci), key=len, reverse=True))
+
+# confine destro comune: l'unita'/il mese non deve proseguire in altra parola
+_CONFINE_DX = r"(?![A-Za-z0-9])"
+_RX_MISURA = re.compile(
+    r"\b\d+(?:[.,]\d+)?\s?(?:(?i:%s)|%s)%s"
+    % (_alternativa_lunga(_UNITA_MISURA_ESTESA),
+       _alternativa_lunga(_UNITA_MISURA), _CONFINE_DX))
+_MESE = r"(?i:%s)" % _alternativa_lunga(_MESI_DATA)
+_GIORNO = r"(?:0?[1-9]|[12]\d|3[01])"
+_MESE_NUM = r"(?:0?[1-9]|1[0-2])"
+_ANNO = r"\d{4}"
+# Date intere: giorno mese anno, mese giorno anno, ISO, numeriche / e .
+# (giorno/mese in intervalli plausibili). Piu' pattern, stesso tipo "data".
+_RX_DATA = (
+    re.compile(r"\b%s\s+%s\s+%s\b" % (_GIORNO, _MESE, _ANNO)),
+    re.compile(r"\b%s\s+%s,?\s+%s\b" % (_MESE, _GIORNO, _ANNO)),
+    re.compile(r"\b%s-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b" % _ANNO),
+    re.compile(r"(?<![\w.])%s[/.]%s[/.]%s\b" % (_GIORNO, _MESE_NUM, _ANNO)),
+)
+# Tipi contenitore: un fatto strettamente dentro il loro span non e' un
+# frammento da emettere; la soppressione e' dichiarata in ultimo_trova_fatti.
+_FATTI_CONTENITORE = ("data", "misura")
+
 _FATTO = (
     ("codice", re.compile(r"\b[A-Za-z0-9]{%d,}(?:[-_][A-Za-z0-9]{%d,%d})+\b"
                           % (FATTI_CODICE_SEG_INIZIALE_MIN, FATTI_CODICE_SEG_MIN, FATTI_CODICE_SEG_MAX))),
@@ -1546,7 +1616,11 @@ _FATTO = (
     ("numero", re.compile(r"\b\d{%d,}\b" % FATTI_NUMERO_CIFRE_MIN)),
     ("nome", re.compile(r"\b[A-Z][a-z]{%d,}(?:\s+[A-Z][a-z]{%d,})*\b"
                         % (FATTI_NOME_PAROLA_MIN - 1, FATTI_NOME_PAROLA_MIN - 1))),
-    ("misura", re.compile(r"\b\d+(?:[.,]\d+)?\s?(?:terawatt|gigawatt|megawatt|kilowatt|watt|TB|GB|MB|GHz|MHz|volt|ampere)\b", re.I)),
+    ("data", _RX_DATA[0]),
+    ("data", _RX_DATA[1]),
+    ("data", _RX_DATA[2]),
+    ("data", _RX_DATA[3]),
+    ("misura", _RX_MISURA),
     ("chiave", re.compile(r"\b[A-Za-z0-9_\-]{%d,}\b" % FATTI_CHIAVE_MIN)),
     ("virgolette", re.compile(r'"([^"\n]{%d,%d})"' % (FATTI_VIRGOLETTE_MIN, FATTI_VIRGOLETTE_MAX))),
     ("label", re.compile(r"\b(?:password|pwd|segreto|secret|chiave|token|pin)\s*(?:[:=]{1,2}|(?:e|è|is)\b)\s*[\x22\x27]?([A-Za-z0-9_\-]+)", re.I)),
@@ -1620,7 +1694,10 @@ def trova_fatti(testo: str, max_per_tipo: Optional[int] = None, contesto: Option
     max(FATTI_FREQ_MIN, len(testo)//FATTI_FREQ_DIVISORE). Evidenza additiva in
     ``ultimo_trova_fatti`` (contesto usato+sorgente, fatti trovati/scartati per
     frequenza, formula e ingressi): scartato != assente, il testo integrale
-    resta su disco.
+    resta su disco. Misure e date intere dai registri dichiarati
+    (_UNITA_MISURA / _UNITA_MISURA_ESTESA / _MESI_DATA): i frammenti strettamente
+    contenuti nel loro span sono soppressi e contati in
+    ``fatti_contenuti_soppressi`` (soppresso != assente).
     """
     testo = testo or ""
     prima = FATTI_CONTESTO_PRIMA if contesto is None else int(contesto)
@@ -1628,6 +1705,7 @@ def trova_fatti(testo: str, max_per_tipo: Optional[int] = None, contesto: Option
     scartati_frequenza = 0
 
     out: List[Dict[str, Any]] = []
+    spans: List[Tuple[int, int]] = []
     seen: set = set()
     for tipo, rx in _FATTO:
         n = 0
@@ -1661,8 +1739,22 @@ def trova_fatti(testo: str, max_per_tipo: Optional[int] = None, contesto: Option
             out.append({"tipo": tipo, "valore": v, "pos": m.start(), "count": freq,
                         "percentuale": round(100.0 * m.start() / max(1, len(testo)), 1),
                         "contesto": " ".join(testo[a:b].split())})
+            spans.append((m.start(), m.end()))
             n += 1
             if max_per_tipo is not None and n >= max_per_tipo: break
+    # Soppressione dichiarata dei frammenti: un fatto strettamente dentro lo
+    # span di una data/misura intera non e' un fatto separato (no "March",
+    # no "2031", no "184"). Il contenitore stesso (span uguale) resta.
+    contenitori = [sp for f, sp in zip(out, spans) if f["tipo"] in _FATTI_CONTENITORE]
+    tenuti: List[Dict[str, Any]] = []
+    soppressi = 0
+    for f, (a, b) in zip(out, spans):
+        if f["tipo"] not in _FATTI_CONTENITORE and any(
+                ca <= a and b <= cb and (a, b) != (ca, cb) for ca, cb in contenitori):
+            soppressi += 1
+            continue
+        tenuti.append(f)
+    out = tenuti
     out.sort(key=lambda d: d["pos"])
     # Evidenza additiva (punto 07t): contesto usato+sorgente, scarti per
     # frequenza contati, formula e ingressi della frequenza massima dichiarati.
@@ -1671,51 +1763,13 @@ def trova_fatti(testo: str, max_per_tipo: Optional[int] = None, contesto: Option
         "contesto_prima": prima, "contesto_dopo": FATTI_CONTESTO_DOPO,
         "sorgente_contesto": "default_dichiarato" if contesto is None else "chiamante",
         "fatti_trovati": len(out), "fatti_scartati_frequenza": scartati_frequenza,
+        "fatti_contenuti_soppressi": soppressi,
         "len_testo": len(testo),
         "frequenza_max_alfanumerici": FATTI_FREQ_MAX_ALFANUM,
         "frequenza_max_altri": max_freq_altri,
         "formula_frequenza_max_altri": "max(%d, len(testo)//%d)" % (FATTI_FREQ_MIN, FATTI_FREQ_DIVISORE),
     })
     return out
-
-
-def _fatti_in_range(tutti_i_fatti, start, end, signal_rank, tetto_fatti):
-    """Blocco 'CHIAVE -> ...' con i fatti (ordinati per rarita') in [start, end).
-
-    Tagli di politica dichiarata (punto 07q): singolo fatto oltre FATTO_MAX_CHAR
-    accorciato, fatti oltre il tetto scartati. Conteggi in ``ultimo_fatti``
-    (fatti_tagliati, fatti_scartati): omesso dichiarato != assente, i fatti
-    restano nel testo del ramo su disco.
-    """
-    fatti = [
-        "%s:%s" % (f["tipo"], f["valore"])
-        for f in tutti_i_fatti
-        if start <= f["pos"] < end
-    ]
-    ev = {"fatti_tagliati": 0, "fatti_scartati": 0, "parent_tagliati_char": 0,
-          "tetto_fatti": tetto_fatti, "sorgente_tetto": "chiamante"}
-    if not fatti:
-        ultimo_fatti.clear()
-        ultimo_fatti.update(ev)
-        return ""
-    fatti.sort(key=lambda v: signal_rank.get(v.split(":", 1)[0], 99))
-    visibili, usati = [], 0
-    for f in fatti:
-        if len(f) > FATTO_MAX_CHAR:
-            ev["fatti_tagliati"] += 1
-            f = f[:FATTO_MAX_CHAR - 3] + "..."
-        if visibili and usati + len(f) + 2 > tetto_fatti:
-            break
-        visibili.append(f)
-        usati += len(f) + 2
-    blocco = "CHIAVE -> " + ", ".join(visibili)
-    resto = len(fatti) - len(visibili)
-    ev["fatti_scartati"] = resto
-    if resto:
-        blocco += " (+%d altri nel ramo)" % resto
-    ultimo_fatti.clear()
-    ultimo_fatti.update(ev)
-    return blocco
 
 
 def prepara_albero_ricco(documento: str, sessione: str, tree: Optional["DocTree"] = None,
@@ -2204,7 +2258,7 @@ def _ask_windows(client,wins,tg,question,max_tokens,temperature,room,registry=No
     })
     out,calls,biggest=[],0,0
     for batch in _fit_batches(wins,room):
-            if False and registry:
+            if registry:
                 registry_section="ALREADY EXTRACTED VALUES (for context):\n"+"\n".join("- "+r for r in registry)+"\n\n"
             else:
                 registry_section=""
@@ -2212,7 +2266,7 @@ def _ask_windows(client,wins,tg,question,max_tokens,temperature,room,registry=No
                             + "VERBATIM EXCERPTS (from the document):\n"
                             + "\n".join("- " + w for w in batch) + "\n\n"
                             + (_lit(tg) if _is_literal(tg) else _schema_for(tg, batch))
-                            + ("The excerpt containing the marker '" + str(locator) + "' holds the complete specification; every exact value in it is part of the answer. " if False else "")
+                            + ("The excerpt containing the marker '" + str(locator) + "' holds the complete specification; every exact value in it is part of the answer. " if locator else "")
                             + "Copy exact text. If none, reply NOT FOUND.")
 
             biggest = max(biggest, len(p))
@@ -2232,22 +2286,6 @@ def _ask_windows(client,wins,tg,question,max_tokens,temperature,room,registry=No
                 if _complete:
                     break
     return out,calls,biggest
-
-
-def _pack_windows(wins, budget: int):
-    """Fill the budget with the windows that fit, skipping those that do not.
-
-    A `break` here discarded every later window as soon as one did not fit:
-    the residual budget stayed unused and a single oversized first occurrence
-    emptied the whole target. Skipping keeps the evidence that still fits.
-    """
-    used, out = 0, []
-    for w in wins:
-        if used + len(w) <= budget:
-            out.append(w)
-            used += len(w)
-    return out
-
 
 
 def _score_windows(wins, q, cap=None):
@@ -2301,53 +2339,20 @@ def _score_windows(wins, q, cap=None):
     return [w for _, _, w in kept]
 
 
-def _dedup_by_overlap(wins, threshold=None):
-    """Drop windows overlapping a kept window by more than `threshold`.
-
-    Overlap is measured on word sets. Deterministic, O(n^2) but n is small.
-
-    Funzione FUORI dal percorso stepwise (punto 07t, voce 6.5): grep di tutti
-    i .py del package (client, memory, docs, rami, ram_guard, __main__,
-    __init__) = ZERO consumatori, solo questa definizione e il commento storico
-    in ask_stepwise che ne dichiara la rimozione dal percorso. API mantenuta,
-    non rimossa. La soglia DEDUP_SOGLIA_OVERLAP (0.5) e' politica dichiarata,
-    non misura; se chiamata, ``ultimo_dedup`` dichiara input/output/scartati,
-    soglia e sorgente: scartato != assente.
-    """
-    _src_threshold = "default_dichiarato" if threshold is None else "chiamante"
-    if threshold is None:
-        threshold = DEDUP_SOGLIA_OVERLAP
-    out = []
-    for w in wins:
-        w_set = set(w.split())
-        if not w_set:
-            continue
-        keep = True
-        for prev in out:
-            ov = len(w_set & set(prev.split())) / len(w_set)
-            if ov > threshold:
-                keep = False
-                break
-        if keep:
-            out.append(w)
-    ultimo_dedup.clear()
-    ultimo_dedup.update({
-        "finestre_input": len(wins), "finestre_output": len(out),
-        "finestre_scartate": len(wins) - len(out),
-        "threshold": float(threshold),
-        "sorgente_threshold": _src_threshold,
-    })
-    return out
-
-def _synth_rows(targets, found, evidence=None):
+def _synth_rows(targets, found, evidence=None, statuses=None):
     """One row per requested label, in order, with an explicit MISSING.
-    
+
     Split multi-value findings on newlines: each atomic value gets its own
     labeled row so the model can copy them individually without losing
-    continuation lines.
+    continuation lines. ``statuses`` (label -> (status, reason)) distingue il
+    silenzio del modello (MISSING_FIELD) dall'assenza dichiarata (NOT FOUND);
+    senza stato dichiarato resta il MISSING storico. MISSING_FIELD non e' mai
+    contato come valore trovato.
     """
     by_lab = {}
     for lab, k, v in found:
+        if str(v).strip() in ("", _MISSING_FIELD):
+            continue
         by_lab.setdefault(lab, []).append((k, v))
     rows, missing = [], []
     for i, _tg in enumerate(targets, 1):
@@ -2363,89 +2368,42 @@ def _synth_rows(targets, found, evidence=None):
                     if ev:
                         rows.append("  [EXCERPT] " + str(ev))
         else:
-            rows.append(f"- {lab}: MISSING")
+            st = (statuses or {}).get(lab, ("", ""))[0]
+            marker = (_MISSING_FIELD if st == "missing_field"
+                      else "NOT FOUND" if st == "not_found_declared" else "MISSING")
+            rows.append(f"- {lab}: {marker}")
             missing.append(lab)
     return "\n".join(rows), missing
 
 
-def _fallback_synth(found, targets):
+def _fallback_synth(found, targets, statuses=None):
     """Deterministic re-render of already-grounded Stage-1 findings.
 
     Used only when the synthesis model cannot copy the values faithfully.
     Python does not decide content here: the values are already grounded,
     this only re-renders them so nothing is lost. Labels follow target order.
+    ``statuses``: silenzio => MISSING_FIELD, assenza dichiarata => NOT FOUND,
+    senza stato il MISSING storico. MISSING_FIELD non e' un valore trovato.
     """
     rows = []
     for i, _tg in enumerate(targets, 1):
         lab = f"N{i}"
         vals = []
         for (l, k, v) in found:
-            if l == lab:
+            if l == lab and str(v).strip() not in ("", _MISSING_FIELD):
                 vals.extend(x.strip() for x in str(v).split("\n") if x.strip())
         if vals:
             for v in vals:
                 rows.append(f"{lab}: {v}")
         else:
-            rows.append(f"{lab}: MISSING")
+            st = (statuses or {}).get(lab, ("", ""))[0]
+            marker = (_MISSING_FIELD if st == "missing_field"
+                      else "NOT FOUND" if st == "not_found_declared" else "MISSING")
+            rows.append(f"{lab}: {marker}")
     return "\n".join(rows)
 
 
 _SYNTH_LINE = re.compile(r"^N(\d+)\s*:\s*(.*)$")
-
-
-def _synth_format_ok(text, targets):
-    """True se ogni riga non vuota e' 'N<n>: ...' con n tra 1 e len(targets)."""
-    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
-    if not lines:
-        return False
-    return all(_SYNTH_LINE.match(ln) and 1 <= int(_SYNTH_LINE.match(ln).group(1)) <= len(targets)
-               for ln in lines)
-
-
-def _extract_synth_lines(text, targets):
-    """Estrae deterministicamente le righe 'N<n>: valore' da un testo.
-
-    Usato quando il modello ha copiato i valori giusti ma ha aggiunto
-    preamboli o meta-commenti: si tengono solo le righe in formato, una per
-    etichetta (la prima), e si marcano MISSING le etichette assenti. I valori
-    sono quelli gia' validati da _validate_synth: nessuna perdita, solo
-    pulizia del formato.
-    """
-    got = {}
-    for ln in str(text or "").splitlines():
-        m = _SYNTH_LINE.match(ln.strip())
-        if m and 1 <= int(m.group(1)) <= len(targets) and m.group(1) not in got:
-            got[m.group(1)] = m.group(2).strip()
-    if not got:
-        return None
-    rows = []
-    for i in range(1, len(targets) + 1):
-        rows.append(f"N{i}: {got.get(str(i), 'MISSING')}")
-    return "\n".join(rows)
-
-
-def _validate_synth(text, found, targets):
-    """Verify every grounded Stage-1 value survived the synthesis copy.
-
-    Returns (ok, missing) where missing maps label -> list of atomic values
-    the model dropped or altered. Only values Python already grounded are
-    checked; nothing here decides content, it only detects loss.
-    """
-    low = str(text or "").casefold()
-    missing = {}
-    for i, _tg in enumerate(targets, 1):
-        lab = f"N{i}"
-        dropped = []
-        for (l, k, v) in found:
-            if l != lab:
-                continue
-            for line in str(v).split("\n"):
-                line = line.strip()
-                if line and line.casefold() not in low:
-                    dropped.append(line)
-        if dropped:
-            missing[lab] = dropped
-    return (len(missing) == 0), missing
 
 
 def _sent_end(doc, i):
@@ -2925,6 +2883,882 @@ def _grounded(val, wins):
     return bool(_grounded_value(val, wins))
 
 
+# Tri-state risposta modello: silenzio != assenza dichiarata. Registro
+# estensibile (tuple) delle assenze esplicite, confrontate normalizzate
+# (_norm_sep: case/separatori insensitive, markdown ai bordi pulito).
+_ASSENZA_DICHIARATA = ("not found", "not-found", "not_found", "notfound",
+                       "missing", "none", "null", "n/a",
+                       "non trovato", "non trovata", "assente")
+_ASSENZA_DICHIARATA_NORM = frozenset(_norm_sep(w) for w in _ASSENZA_DICHIARATA)
+_MISSING_FIELD = "MISSING_FIELD"
+
+
+def _classifica_risposta_modello(val) -> str:
+    """Pura: 'found' / 'not_found_declared' / 'missing_field'.
+
+    Vuoto/solo spazi, etichetta che termina con ':' senza campo dopo, o sola
+    cornice di punteggiatura/markdown => 'missing_field' (il modello tace,
+    non dichiara assenza). Parola di assenza esplicita del registro
+    _ASSENZA_DICHIARATA, da sola o dopo un'etichetta => 'not_found_declared'.
+    Ogni altra risposta => 'found': radicamento/ancoraggio la giudicano dopo.
+    """
+    s = _strip_md_edge(str(val or "").strip())
+    if not s or not re.search(r"[0-9A-Za-zÀ-ÿ]", s):
+        return "missing_field"
+    core = s
+    if ":" in s:
+        head, tail = s.split(":", 1)
+        tail = _strip_md_edge(tail.strip())
+        if head.strip() and not tail:
+            return "missing_field"
+        if tail:
+            core = tail
+    norm = _norm_sep(_strip_md_edge(core.strip().rstrip(".!?")))
+    if norm in ("missing_field", "missing field"):
+        return "missing_field"
+    if norm in _ASSENZA_DICHIARATA_NORM:
+        return "not_found_declared"
+    return "found"
+
+
+def _stepwise_stato_target(label, findings, cls_batch):
+    """Stato di un target processato: precedenza found > not_found_declared
+    > ungrounded_rejected > missing_field, su tutte le risposte dei batch."""
+    vals = [v for l, _k, v in findings if l == label]
+    if any(v.strip() and v not in ("NOT FOUND", _MISSING_FIELD) for v in vals):
+        return "found", "valore radicato e ancorato"
+    if "not_found_declared" in cls_batch:
+        return "not_found_declared", "assenza dichiarata dal modello (NOT FOUND)"
+    if "found" in cls_batch:
+        return "ungrounded_rejected", "valore fornito ma rifiutato da radicamento/ancoraggio"
+    return "missing_field", "risposta vuota o etichetta senza campo"
+
+
+def _stepwise_stato_da_findings(label, findings, ungrounded):
+    """Stato derivato dai findings persistiti (ripresa da checkpoint):
+    valore vero => found, NOT FOUND => not_found_declared, MISSING_FIELD =>
+    missing_field; solo scarti non radicati => ungrounded_rejected."""
+    vals = [v for l, _k, v in findings if l == label]
+    if any(v.strip() and v not in ("NOT FOUND", _MISSING_FIELD) for v in vals):
+        return "found", "valore radicato e ancorato (checkpoint)"
+    if "NOT FOUND" in vals:
+        return "not_found_declared", "NOT FOUND persistito nel checkpoint"
+    if _MISSING_FIELD in vals:
+        return "missing_field", "MISSING_FIELD persistito nel checkpoint"
+    if any(l == label for l, _k, _v in ungrounded):
+        return "ungrounded_rejected", "valore fornito ma rifiutato (checkpoint)"
+    return "missing_field", "nessuna risposta del modello persistita"
+
+
+def _stepwise_sentinella(label, asked, findings, status):
+    """Allinea la sentinella nei findings allo stato del target: un valore
+    vero vince (sentinelle rimosse), altrimenti una sola sentinella coerente:
+    MISSING_FIELD per il silenzio, NOT FOUND per assenza dichiarata/rifiuto."""
+    vals = [v for l, _k, v in findings if l == label]
+    findings[:] = [f for f in findings
+                   if not (f[0] == label and f[2] in ("NOT FOUND", _MISSING_FIELD))]
+    if not any(v.strip() and v not in ("NOT FOUND", _MISSING_FIELD) for v in vals):
+        findings.append((label, asked, _MISSING_FIELD if status == "missing_field" else "NOT FOUND"))
+
+
+def _stepwise_target_status(targets, statuses):
+    """meta['target_status'] in ordine target: ogni etichetta ha stato e
+    motivo dichiarati; un target mai processato e' 'not_processed'."""
+    out = []
+    for i, tg in enumerate(targets, 1):
+        lab = f"N{i}"
+        st, reason = statuses.get(lab, ("not_processed", "target non processato in questo run"))
+        out.append({"label": lab, "target": _target_pair(tg)[1], "status": st, "reason": reason})
+    return out
+
+
+# ----------------------------------------------------------------------------
+# Ancoraggio entita-valore deterministico (zero dipendenze):
+# BM25 lessicale sulle frasi sorgente + verifica stessa frase O-A-V.
+# ----------------------------------------------------------------------------
+_ANCHOR_SKIP_VALUES = frozenset(("not found", "missing", "none", "null"))
+_ANCHOR_STOPWORDS = frozenset((
+    # English function + framing words
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+    "of", "in", "on", "at", "to", "for", "with", "by", "from", "as", "into",
+    "about", "that", "this", "these", "those", "what", "which", "who", "whom",
+    "whose", "where", "when", "why", "how", "do", "does", "did", "have", "has",
+    "had", "can", "could", "will", "would", "shall", "should", "may", "might",
+    "and", "or", "not", "it", "its", "his", "her", "their", "our", "your", "my",
+    "if", "then", "else", "please", "find", "give", "list", "return", "tell",
+    "show", "reply", "answer", "exact", "exactly", "only", "format", "using",
+    "use", "document", "source", "text", "line", "lines", "extract", "report",
+    "provide", "specify", "state", "quote", "verbatim", "output", "found",
+    "missing", "none", "null", "part", "parts", "all", "check", "value",
+    "values", "item", "items", "copy", "requested", "context", "section",
+    # Italian function + framing words
+    "il", "lo", "la", "gli", "le", "un", "uno", "una", "di", "del", "dello",
+    "della", "dei", "degli", "delle", "al", "allo", "alla", "ai", "agli", "alle",
+    "da", "dal", "dallo", "dalla", "dai", "dagli", "dalle", "nel", "nello",
+    "nella", "nei", "negli", "nelle", "su", "sul", "sullo", "sulla", "sui",
+    "sugli", "sulle", "per", "con", "tra", "fra", "che", "cui", "chi", "quale",
+    "quali", "come", "dove", "quando", "quanto", "quanti", "quanta", "quante",
+    "ed", "oppure", "non", "si", "se", "ma", "questo", "questa", "questi",
+    "queste", "quello", "quella", "sono", "era", "essere", "avere", "trovato",
+    "trova", "dimmi", "dammi", "indica", "restituisci", "risposta", "rispondi",
+    "formato", "valore", "valori", "esatto", "esatta", "documento", "testo",
+    "estrai", "riporta", "fornisci", "controlla", "favore", "solo", "assente",
+    "nessun", "nessuno", "nessuna", "elenca", "copia",
+))
+_ANCHOR_PREPS = frozenset(("of", "for", "di", "del", "dello", "della", "dei", "degli", "delle", "per"))
+_ANCHOR_ATTR_HINTS = frozenset((
+    "code", "codice", "key", "chiave", "id", "identifier", "identificatore",
+    "number", "numero", "fuel", "carburante", "reserve", "riserva",
+    "port", "porta", "version", "versione", "value", "valore", "name", "nome",
+    "address", "indirizzo", "url", "host", "token", "password", "secret",
+    "segreto", "status", "stato", "pressure", "pressione", "weight", "peso",
+    "speed", "velocita", "temp", "temperature", "temperatura", "date", "data",
+    "count", "size", "capacity", "capacita", "rate", "limit", "limite",
+    "mass", "massa", "voltage", "tensione", "power", "potenza",
+    "frequency", "frequenza", "level", "livello", "owner", "proprietario",
+    "serial", "seriale", "pin", "ratio", "threshold", "soglia", "timeout",
+))
+_ANCHOR_CLAUSE_RE = re.compile(
+    r"(?<=[.!?;])\s+|\r?\n+|,\s+(?:whereas|while|however|mentre|invece)\s+", re.I
+)
+_ANCHOR_FORMAT_SENT_RE = re.compile(
+    r"\b(?:reply\s+(?:with|as|using)|rispondi\s+(?:con|in|usando)|"
+    r"output\s+(?:only|format)|if\s+not\s+found|if\s+none|if\s+missing|"
+    r"se\s+non\s+trovat|se\s+assent|use\s+only|usa\s+solo|"
+    r"do\s+not\s+invent|non\s+inventare|copy\s+exact|copia\s+esatt)\b", re.I
+)
+_ANCHOR_N_LINE_RE = re.compile(r"^(\s*(?:[-*]\s+)?(?:\*\*|__)?)(N(\d+))((?:\*\*|__)?\s*:\s*)(.+?)\s*$")
+# Come sopra ma il campo puo' essere vuoto: "N1: " e' silenzio, non valore.
+_ANCHOR_N_LINE_ANY_RE = re.compile(r"^(\s*(?:[-*]\s+)?(?:\*\*|__)?)(N(\d+))((?:\*\*|__)?\s*:\s*)(.*)$")
+
+
+def _ancoraggio_riga_tristate(ln):
+    """Riga N<k>: tri-state, NON un controllo di ancoraggio.
+
+    Campo vuoto/etichetta senza campo => riga riscritta 'N<k>: MISSING_FIELD'
+    + entry missing_field. Assenza dichiarata (NOT FOUND/MISSING/NONE/NULL,
+    registro estensibile) => riga invariata + entry not_found_declared con
+    result canonico 'NOT FOUND'. Ritorna (riga, entry) o None se la riga non
+    e' una riga N<k>: tri-state (valore vero o prosa): la giudica l'ancoraggio.
+    """
+    m = _ANCHOR_N_LINE_ANY_RE.match(ln)
+    if not m:
+        return None
+    lead, label, _num, sep, raw_val = m.groups()
+    cls = _classifica_risposta_modello(raw_val)
+    if cls == "missing_field":
+        return (f"{lead}{label}{sep}{_MISSING_FIELD}",
+                {"label": label, "status": "missing_field",
+                 "result": _MISSING_FIELD, "verified": False})
+    if cls == "not_found_declared":
+        return (ln,
+                {"label": label, "status": "not_found_declared",
+                 "result": "NOT FOUND", "verified": False})
+    return None
+_ANCHOR_TOK_RE = re.compile(r"[a-z0-9\u00e0-\u00f9]+", re.I)
+_ANCHOR_PLACEHOLDER_RE = re.compile(r"^n\d+$")
+_ANCHOR_SYNONYMS: Dict[str, Tuple[str, ...]] = {
+    "versione": ("version",), "version": ("versione",),
+    "libreria": ("library",), "library": ("libreria",),
+    "porta": ("port", "base_url"), "port": ("porta", "base_url"),
+    "server": ("base_url",),
+    "valore": ("value",), "value": ("valore",),
+    "indirizzo": ("address",), "address": ("indirizzo",),
+    "manutentore": ("maintainer", "author"), "maintainer": ("manutentore", "author"),
+    "nome": ("name",), "name": ("nome",),
+    "codice": ("code",), "code": ("codice",),
+    "chiave": ("key",), "key": ("chiave",),
+}
+
+
+def _anchor_policy(k1: float, b: float, min_idf_coverage: float, min_ratio_top: float) -> Dict[str, Any]:
+    return {
+        "bm25_k1": float(k1),
+        "bm25_b": float(b),
+        "bm25_min_idf_coverage": float(min_idf_coverage),
+        "bm25_min_ratio_top": float(min_ratio_top),
+        "source": "politica_dichiarata",
+    }
+
+
+def _split_frasi_ancoraggio(source: Any) -> List[str]:
+    """Divide il testo sorgente in frasi/righe atomiche deduplicate."""
+    if source is None:
+        return []
+    raw_items = [source] if isinstance(source, str) else list(source)
+    out: List[str] = []
+    seen = set()
+    for item in raw_items:
+        if not item:
+            continue
+        for part in _ANCHOR_CLAUSE_RE.split(str(item)):
+            s = part.strip()
+            if not s:
+                continue
+            key = " ".join(s.casefold().split())
+            if key not in seen:
+                seen.add(key)
+                out.append(s)
+    return out
+
+
+def _clean_anchor_query(query: str) -> str:
+    """Rimuove frasi di sola formattazione/istruzione e placeholder N<k>:."""
+    txt = str(query or "").strip()
+    if not txt:
+        return ""
+    segs = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\r?\n+", txt) if s.strip()]
+    kept = [s for s in segs if not _ANCHOR_FORMAT_SENT_RE.search(s)]
+    chosen = " ".join(kept if kept else segs)
+    chosen = re.sub(r"<[^>]{1,40}>", " ", chosen)
+    chosen = re.sub(r"\bN\d+\s*:", " ", chosen)
+    return " ".join(chosen.split())
+
+
+def _tokens_ancoraggio(text: str, *, keep_preps: bool = False) -> List[str]:
+    """Tokenizza in modo deterministico scartando stopword e placeholder."""
+    out: List[str] = []
+    for tok in _ANCHOR_TOK_RE.findall(_strip_md_edge(str(text or "")).casefold()):
+        if _ANCHOR_PLACEHOLDER_RE.match(tok):
+            continue
+        if tok in _ANCHOR_STOPWORDS and not (keep_preps and tok in _ANCHOR_PREPS):
+            continue
+        if len(tok) < 2 and not tok.isdigit():
+            continue
+        out.append(tok)
+    return out
+
+
+def _anchor_term_variants(term: str) -> Tuple[str, ...]:
+    t = str(term).casefold()
+    variants = [t]
+    if len(t) > 4 and t.endswith("s"):
+        variants.append(t[:-1])
+    elif len(t) >= 4 and t.isalpha():
+        variants.append(t + "s")
+    for syn in _ANCHOR_SYNONYMS.get(t, ()):
+        variants.append(syn.casefold())
+    return tuple(dict.fromkeys(variants))
+
+
+def _anchor_term_matches(term: str, s_tokens: set, s_norm: str) -> bool:
+    for v in _anchor_term_variants(term):
+        if "_" in v:
+            v_norm = " ".join(v.replace("_", " ").split())
+            if v_norm and re.search(r"(?<!\w)" + re.escape(v_norm) + r"(?!\w)", s_norm):
+                return True
+            if v in s_tokens:
+                return True
+        elif v in s_tokens:
+            return True
+    return False
+
+
+def _anchor_term_tf(term: str, d_tokens: List[str], d_norm: str) -> int:
+    total = 0
+    for v in _anchor_term_variants(term):
+        if "_" in v:
+            v_norm = " ".join(v.replace("_", " ").split())
+            if v_norm:
+                total += len(re.findall(r"(?<!\w)" + re.escape(v_norm) + r"(?!\w)", d_norm))
+        else:
+            total += d_tokens.count(v)
+    return total
+
+
+def _val_in_frase(val: str, frase: str) -> bool:
+    """Verifica presenza esatta (confini parola, separatori normalizzati) del valore."""
+    f_norm = _norm_sep(frase)
+    if not f_norm:
+        return False
+    raw = _strip_md_edge(str(val or "").strip())
+    candidates = [raw]
+    if ": " in raw:
+        tail = _strip_md_edge(raw.split(": ", 1)[1].strip())
+        if tail:
+            candidates.append(tail)
+    for cand in candidates:
+        v_norm = _norm_sep(cand)
+        if not v_norm or v_norm in _ANCHOR_SKIP_VALUES:
+            continue
+        if re.search(r"(?<!\w)" + re.escape(v_norm) + r"(?!\w)", f_norm):
+            return True
+    return False
+
+
+def _split_oggetto_attributo(query: str, locator: Optional[str] = None) -> Tuple[List[str], List[str]]:
+    """Separa i termini della query in (oggetto/entita, attributo)."""
+    cleaned_q = _clean_anchor_query(query)
+    if locator:
+        cleaned_loc = _clean_anchor_query(locator)
+        if cleaned_loc and cleaned_loc.casefold() != cleaned_q.casefold():
+            obj_toks = list(dict.fromkeys(_tokens_ancoraggio(cleaned_loc)))
+            attr_toks = [t for t in dict.fromkeys(_tokens_ancoraggio(cleaned_q)) if t not in obj_toks]
+            if obj_toks:
+                return obj_toks, attr_toks
+    q_with_prep = _tokens_ancoraggio(cleaned_q, keep_preps=True)
+    for i, tok in enumerate(q_with_prep):
+        if tok in _ANCHOR_PREPS:
+            left = [t for t in q_with_prep[:i] if t not in _ANCHOR_STOPWORDS]
+            right = [t for t in q_with_prep[i + 1:] if t not in _ANCHOR_STOPWORDS]
+            if left and right:
+                obj = list(dict.fromkeys(right))
+                attr = [t for t in dict.fromkeys(left) if t not in obj]
+                return obj, attr
+    q_toks = list(dict.fromkeys(_tokens_ancoraggio(cleaned_q)))
+    if not q_toks:
+        return [], []
+    if len(q_toks) == 1:
+        return q_toks, []
+    for i, tok in enumerate(q_toks):
+        if tok in _ANCHOR_ATTR_HINTS and i > 0:
+            return q_toks[:i], q_toks[i:]
+    mid = max(1, len(q_toks) // 2)
+    return q_toks[:mid], q_toks[mid:]
+
+
+def _bm25_frasi(
+    query_tokens: List[str],
+    docs_tokens: List[List[str]],
+    docs_norms: List[str],
+    k1: float = ANCHOR_BM25_K1,
+    b: float = ANCHOR_BM25_B,
+) -> Tuple[List[float], Dict[str, float], float]:
+    """Calcola Okapi BM25 deterministico (IDF non negativo RSJ+1) sulle frasi."""
+    n = len(docs_tokens)
+    uniq_q = list(dict.fromkeys(query_tokens))
+    if n == 0 or not uniq_q:
+        return [0.0] * n, {}, 0.0
+    avgdl = sum(len(d) for d in docs_tokens) / float(n)
+    if avgdl <= 0.0:
+        avgdl = 1.0
+    docs_sets = [set(d) for d in docs_tokens]
+    idf: Dict[str, float] = {}
+    for t in uniq_q:
+        df = sum(1 for ds, dn in zip(docs_sets, docs_norms) if _anchor_term_matches(t, ds, dn))
+        idf[t] = math.log((n - df + 0.5) / (df + 0.5) + 1.0)
+    total_idf = sum(idf.values())
+    scores: List[float] = []
+    for d, dn in zip(docs_tokens, docs_norms):
+        dl = len(d)
+        sc = 0.0
+        for t in uniq_q:
+            tf = _anchor_term_tf(t, d, dn)
+            if tf > 0:
+                denom = tf + k1 * (1.0 - b + b * dl / avgdl)
+                sc += idf[t] * (tf * (k1 + 1.0)) / denom
+        scores.append(sc)
+    return scores, idf, total_idf
+
+
+# ----------------------------------------------------------------------------
+# Gate deterministico di relazione (registro estensibile, zero dipendenze).
+# Ogni controllore e' una funzione pura: contesto -> (ok, motivo).
+# Nessuna soglia arbitraria: solo struttura della clausola e termini query.
+# ----------------------------------------------------------------------------
+_ANCHOR_NEG_CUES = frozenset((
+    "not", "non", "no", "never", "mai", "senza", "neither", "nor", "ne", "né",
+))
+_ANCHOR_NEG_STEMS = frozenset((
+    "isn", "aren", "wasn", "weren", "doesn", "don", "didn", "won", "wouldn",
+    "couldn", "shouldn", "mightn", "mustn", "can", "hadn", "hasn", "haven",
+))
+_ANCHOR_COND_MARKERS = frozenset(("if", "se", "unless", "qualora", "qualvolta"))
+_ANCHOR_COND_BIGRAMS = (("nel", "caso"), ("in", "caso"), ("in", "case"))
+_ANCHOR_IRREALIS = frozenset((
+    "would", "sarebbe", "sarebbero", "potrebbe", "potrebbero", "could", "might",
+))
+_ANCHOR_COND_QUERY = frozenset((
+    "if", "se", "when", "quando", "condition", "condizione", "caso", "case",
+    "hypothetical", "ipotetico", "ipotetica", "conditional", "condizionale",
+))
+_ANCHOR_TEMPORAL_CUES = frozenset((
+    "former", "formerly", "ex", "previous", "previously", "expired", "scaduto",
+    "scaduta", "precedente", "futuro", "futura", "future", "prossimo",
+    "prossima", "entrante", "upcoming", "dismesso", "retired", "deprecated",
+    "obsolete", "obsoleto", "vecchio", "vecchia",
+))
+_ANCHOR_FUTURE_AUX = frozenset(("will", "shall"))
+_ANCHOR_FRAME_STARTS = frozenset(("from", "dal", "dallo", "dalla", "starting"))
+_ANCHOR_EXAMPLE_CUES = frozenset(("example", "esempio", "instance", "istanza"))
+_ANCHOR_LIMIT_CUES = frozenset((
+    "limit", "limite", "threshold", "soglia", "maximum", "massimo", "massima",
+    "minimum", "minimo", "minima", "max", "min", "cap", "ceiling", "floor",
+))
+_ANCHOR_MEASURE_CUES = frozenset((
+    "measured", "misura", "misurato", "misurata", "reading", "lettura",
+    "detected", "rilevato", "rilevata", "observed", "osservato", "osservata",
+    "actual", "effettivo", "effettiva",
+))
+_ANCHOR_COPULAS = frozenset((
+    "is", "are", "was", "were", "be", "been", "being", "e", "è", "sono", "era",
+    "erano", "essere", "diventa", "diventerebbe", "remains", "resta", "rimane",
+))
+_ANCHOR_DETS = frozenset((
+    "the", "a", "an", "il", "lo", "la", "gli", "le", "un", "uno", "una",
+    "this", "that", "these", "those", "questo", "questa", "questi", "queste",
+    "quello", "quella", "its", "his", "her", "their", "our", "your", "my",
+))
+
+
+def _anchor_frase_tokens(frase: str) -> List[str]:
+    return [m.group(0).casefold() for m in _ANCHOR_TOK_RE.finditer(str(frase))]
+
+
+def _anchor_val_span(toks: List[str], val: str) -> Optional[Tuple[int, int]]:
+    v_toks = [m.group(0).casefold() for m in _ANCHOR_TOK_RE.finditer(str(val))]
+    if not v_toks:
+        return None
+    n = len(v_toks)
+    for i in range(len(toks) - n + 1):
+        if toks[i:i + n] == v_toks:
+            return (i, i + n)
+    return None
+
+
+def _anchor_term_pos(toks: List[str], term: str) -> Optional[int]:
+    for v in _anchor_term_variants(term):
+        if "_" in v:
+            parts = v.split()
+            for i in range(len(toks) - len(parts) + 1):
+                if toks[i:i + len(parts)] == parts:
+                    return i
+        else:
+            for i, t in enumerate(toks):
+                if t == v:
+                    return i
+    return None
+
+
+def _anchor_neg_pos(toks: List[str]) -> List[int]:
+    out = []
+    for i, t in enumerate(toks):
+        if t in _ANCHOR_NEG_CUES:
+            out.append(i)
+        elif t in _ANCHOR_NEG_STEMS and i + 1 < len(toks) and toks[i + 1] == "t":
+            out.append(i)
+    return out
+
+
+def _anchor_link_gaps(toks, val_span, anchor_pos):
+    vs, ve = val_span
+    left = [p for p in anchor_pos if p < vs]
+    right = [p for p in anchor_pos if p >= ve]
+    gap_l = toks[(max(left) + 1) if left else 0:vs]
+    gap_r = toks[ve:(min(right)) if right else len(toks)]
+    return gap_l, gap_r
+
+
+def _anchor_neg_altro_oggetto(toks: List[str], p: int, ctx) -> bool:
+    """Negazione dopo il valore: nega un oggetto alternativo, non il legame?
+    Struttura: nello scope della negazione ricompare un'ancora oggetto/
+    attributo della query E almeno un termine contenutistico estraneo alla
+    query (il capo alternativo, es. "not the hovercraft code"). Senza capo
+    alternativo la negazione resta sul legame: conservativo."""
+    anchors = set(ctx["obj_toks"]) | set(ctx["attr_toks"])
+    ha_ancora = False
+    ha_estraneo = False
+    for t in toks[p + 1:]:
+        if t in anchors:
+            ha_ancora = True
+        elif (len(t) >= 2 and t not in _ANCHOR_STOPWORDS
+              and t not in _ANCHOR_DETS and t not in _ANCHOR_COPULAS
+              and t not in _ANCHOR_NEG_CUES and t not in _ANCHOR_NEG_STEMS):
+            ha_estraneo = True
+    return ha_ancora and ha_estraneo
+
+
+def _anchor_rel_negazione(ctx) -> Tuple[bool, str]:
+    toks, vs_ve = ctx["toks"], ctx["val_span"]
+    negs = _anchor_neg_pos(toks)
+    if not negs:
+        return True, ""
+    if any(t in _ANCHOR_NEG_CUES for t in ctx["query_toks"]):
+        return True, ""
+    vs, ve = vs_ve
+    left = [p for p in ctx["anchor_pos"] if p < vs]
+    right = [p for p in ctx["anchor_pos"] if p >= ve]
+    lo = (max(left) + 1) if left else 0
+    hi = min(right) if right else len(toks)
+    for p in negs:
+        if lo <= p < vs:
+            return False, "negazione_nel_legame_valore"
+        if ve <= p < hi and not _anchor_neg_altro_oggetto(toks, p, ctx):
+            return False, "negazione_nel_legame_valore"
+    return True, ""
+
+
+def _anchor_rel_condizione(ctx) -> Tuple[bool, str]:
+    toks = ctx["toks"]
+    markers = [i for i, t in enumerate(toks) if t in _ANCHOR_COND_MARKERS]
+    for a, b in _ANCHOR_COND_BIGRAMS:
+        for i in range(len(toks) - 1):
+            if toks[i] == a and toks[i + 1] == b:
+                markers.append(i)
+    gap_l, gap_r = _anchor_link_gaps(toks, ctx["val_span"], ctx["anchor_pos"])
+    irrealis = any(t in _ANCHOR_IRREALIS for t in gap_l + gap_r)
+    if not markers and not irrealis:
+        return True, ""
+    if any(t in _ANCHOR_COND_QUERY for t in ctx["query_toks"]):
+        return True, ""
+    if markers:
+        m = min(markers)
+        end = len(toks)
+        for i in range(m + 1, len(toks)):
+            if toks[i] in _ANCHOR_ATTR_HINTS and i > m + 1:
+                end = i
+                break
+        sub = [t for t in toks[m + 1:end]
+               if t not in _ANCHOR_STOPWORDS and len(t) >= 2]
+        extra = [t for t in sub if t not in ctx["obj_toks"]]
+        if all(t in ctx["q_content"] for t in extra):
+            return True, ""
+    return False, "condizione_non_chiesta"
+
+
+def _anchor_rel_tempo(ctx) -> Tuple[bool, str]:
+    toks = ctx["toks"]
+    vs, ve = ctx["val_span"]
+    cues = set()
+    for i, t in enumerate(toks):
+        if t in _ANCHOR_TEMPORAL_CUES:
+            cues.add(t)
+        elif t in _ANCHOR_FUTURE_AUX:
+            cues.add(t)
+        elif t in _ANCHOR_FRAME_STARTS and i + 1 < len(toks) and toks[i + 1].isdigit():
+            cues.add(toks[i + 1])
+    if not cues:
+        return True, ""
+    if any(c in ctx["q_content"] for c in cues):
+        return True, ""
+    return False, "qualificatore_temporale_non_chiesto"
+
+
+def _anchor_rel_limite(ctx) -> Tuple[bool, str]:
+    toks = ctx["toks"]
+    vs, ve = ctx["val_span"]
+    attr_pos = ctx["attr_pos"]
+    q_limit = any(t in _ANCHOR_LIMIT_CUES for t in ctx["q_content"])
+    if attr_pos:
+        lo, hi = min(attr_pos), max(attr_pos)
+        src_limit = any(
+            t in _ANCHOR_LIMIT_CUES and (lo <= i < vs or ve <= i <= hi)
+            for i, t in enumerate(toks)
+        )
+    else:
+        src_limit = any(t in _ANCHOR_LIMIT_CUES for t in toks)
+    gap_l, gap_r = _anchor_link_gaps(toks, ctx["val_span"], ctx["anchor_pos"])
+    src_measure = any(t in _ANCHOR_MEASURE_CUES for t in gap_l + gap_r)
+    if src_limit and not q_limit:
+        return False, "limite_non_misura"
+    if q_limit and src_measure and not src_limit:
+        return False, "misura_non_limite"
+    return True, ""
+
+
+def _anchor_rel_esempio(ctx) -> Tuple[bool, str]:
+    toks = ctx["toks"]
+    hits = [i for i, t in enumerate(toks) if t in _ANCHOR_EXAMPLE_CUES]
+    if not hits:
+        return True, ""
+    if any(t in _ANCHOR_EXAMPLE_CUES for t in ctx["query_toks"]):
+        return True, ""
+    return False, "esempio_non_attuale"
+
+
+def _anchor_rel_legame(ctx) -> Tuple[bool, str]:
+    toks = ctx["toks"]
+    obj_pos, attr_pos = ctx["obj_pos"], ctx["attr_pos"]
+    if not obj_pos or not attr_pos:
+        return True, ""
+    o_lo, o_hi = min(obj_pos), max(obj_pos)
+    a_lo, a_hi = min(attr_pos), max(attr_pos)
+    if o_hi < a_lo:
+        gap = toks[o_hi + 1:a_lo]
+    elif a_hi < o_lo:
+        gap = toks[a_hi + 1:o_lo]
+    else:
+        return True, ""
+    for t in gap:
+        if t in _ANCHOR_STOPWORDS or t in _ANCHOR_DETS or t in _ANCHOR_COPULAS:
+            continue
+        if len(t) < 2 and not t.isdigit():
+            continue
+        if t in ctx["q_content"]:
+            continue
+        if t.endswith("s") and t[:-1] in ctx["q_content"]:
+            continue
+        return False, "oggetto_legato_ad_altro_capo"
+    return True, ""
+
+
+_ANCHOR_REL_CHECKS: Tuple[Tuple[str, Any], ...] = (
+    ("negazione", _anchor_rel_negazione),
+    ("condizione", _anchor_rel_condizione),
+    ("tempo", _anchor_rel_tempo),
+    ("limite", _anchor_rel_limite),
+    ("esempio", _anchor_rel_esempio),
+    ("legame", _anchor_rel_legame),
+)
+
+
+def _verifica_relazione_ancoraggio(
+    frase: str,
+    val: str,
+    query: str,
+    obj_toks: List[str],
+    attr_toks: List[str],
+) -> Dict[str, Any]:
+    """Gate di relazione: esito/motivo per il candidato scelto, senza soglie."""
+    toks = _anchor_frase_tokens(frase)
+    val_span = _anchor_val_span(toks, val)
+    if val_span is None:
+        return {"ok": True, "reason": "valore_non_localizzato_nei_token", "failed": []}
+    obj_pos = [p for p in (_anchor_term_pos(toks, t) for t in obj_toks) if p is not None]
+    attr_pos = [p for p in (_anchor_term_pos(toks, t) for t in attr_toks) if p is not None]
+    q_toks = list(dict.fromkeys(_tokens_ancoraggio(_clean_anchor_query(query), keep_preps=True)))
+    ctx = {
+        "toks": toks,
+        "val_span": val_span,
+        "obj_toks": obj_toks,
+        "attr_toks": attr_toks,
+        "obj_pos": obj_pos,
+        "attr_pos": attr_pos,
+        "anchor_pos": obj_pos + attr_pos,
+        "q_content": set(obj_toks) | set(attr_toks),
+        "query_toks": set(q_toks),
+    }
+    failed: List[str] = []
+    reason = ""
+    for name, check in _ANCHOR_REL_CHECKS:
+        ok, why = check(ctx)
+        if not ok:
+            failed.append(name)
+            if not reason:
+                reason = why
+    return {"ok": not failed, "reason": reason, "failed": failed}
+
+
+def verifica_ancoraggio_valore(
+    value: str,
+    query: str,
+    source: Any,
+    *,
+    locator: Optional[str] = None,
+    k1: float = ANCHOR_BM25_K1,
+    b: float = ANCHOR_BM25_B,
+    min_idf_coverage: float = ANCHOR_BM25_MIN_IDF_COVERAGE,
+    min_ratio_top: float = ANCHOR_BM25_MIN_RATIO_TOP,
+) -> Dict[str, Any]:
+    """Doppio controllo deterministico entita-valore su frasi sorgente.
+
+    1) BM25 lessicale sulle frasi sorgente (copertura IDF + rapporto col top).
+    2) Verifica stessa frase oggetto / attributo / valore.
+    3) Gate di relazione (negazione, condizione, tempo, limite, esempio,
+       legamento soggetto-valore): esito dichiarato in meta["relation"].
+    """
+    policy = _anchor_policy(k1, b, min_idf_coverage, min_ratio_top)
+    val_clean = _strip_md_edge(str(value or "").strip())
+    obj_toks, attr_toks = _split_oggetto_attributo(query, locator=locator)
+    q_toks = list(dict.fromkeys(obj_toks + attr_toks))
+    base: Dict[str, Any] = {
+        "query": str(query or ""),
+        "value": val_clean,
+        "verified": False,
+        "bm25_ok": False,
+        "same_sentence_ok": False,
+        "bm25_score": 0.0,
+        "bm25_top_score": 0.0,
+        "bm25_ratio": 0.0,
+        "idf_coverage": 0.0,
+        "object_tokens": obj_toks,
+        "attribute_tokens": attr_toks,
+        "missing_object": list(obj_toks),
+        "missing_attribute": list(attr_toks),
+        "matched_sentence": "",
+        "sentences_total": 0,
+        "reason": "",
+        "relation": {"ok": False, "reason": "", "failed": []},
+        "policy": policy,
+    }
+    if not val_clean or _norm_sep(val_clean) in _ANCHOR_SKIP_VALUES:
+        base["verified"] = True
+        base["reason"] = "valore_skip"
+        return base
+    if not q_toks:
+        base["verified"] = True
+        base["reason"] = "nessun_termine_query"
+        return base
+    frasi = _split_frasi_ancoraggio(source)
+    base["sentences_total"] = len(frasi)
+    if not frasi:
+        base["reason"] = "sorgente_vuota"
+        return base
+    docs_tokens = [_ANCHOR_TOK_RE.findall(f.casefold()) for f in frasi]
+    # BM25 uses content tokens + underscore-friendly norms
+    docs_space_norms = [" ".join(f.replace("_", " ").casefold().split()) for f in frasi]
+    scores, idf, total_idf = _bm25_frasi(q_toks, docs_tokens, docs_space_norms, k1=k1, b=b)
+    top_score = max(scores) if scores else 0.0
+    base["bm25_top_score"] = round(top_score, 6)
+
+    cand_indices = [i for i, f in enumerate(frasi) if _val_in_frase(val_clean, f)]
+    if not cand_indices:
+        base["reason"] = "valore_assente_in_frasi_sorgente"
+        return base
+
+    best_info: Optional[Dict[str, Any]] = None
+    best_rank = None
+    for idx in cand_indices:
+        s_set = set(docs_tokens[idx])
+        s_snorm = docs_space_norms[idx]
+        missing_obj = [t for t in obj_toks if not _anchor_term_matches(t, s_set, s_snorm)]
+        missing_attr = [t for t in attr_toks if not _anchor_term_matches(t, s_set, s_snorm)]
+        same_ok = (not missing_obj) and (not missing_attr)
+        matched_idf = sum(idf[t] for t in q_toks if _anchor_term_matches(t, s_set, s_snorm))
+        idf_cov = (matched_idf / total_idf) if total_idf > 0 else 0.0
+        sc = scores[idx]
+        ratio = (sc / top_score) if top_score > 0 else 0.0
+        bm25_ok = (sc > 0.0) and (idf_cov >= min_idf_coverage) and (ratio >= min_ratio_top)
+        rel = _verifica_relazione_ancoraggio(frasi[idx], val_clean, query, obj_toks, attr_toks)
+        rel_ok = rel["ok"]
+        verified = bm25_ok and same_ok and rel_ok
+        rank = (1 if verified else 0, 1 if rel_ok else 0, 1 if same_ok else 0, 1 if bm25_ok else 0, idf_cov, sc)
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            best_info = {
+                "verified": verified,
+                "bm25_ok": bm25_ok,
+                "same_sentence_ok": same_ok,
+                "bm25_score": round(sc, 6),
+                "bm25_ratio": round(ratio, 6),
+                "idf_coverage": round(idf_cov, 6),
+                "missing_object": missing_obj,
+                "missing_attribute": missing_attr,
+                "matched_sentence": frasi[idx],
+                "relation": rel,
+            }
+    assert best_info is not None
+    base.update(best_info)
+    if base["verified"]:
+        base["reason"] = "ancoraggio_verificato"
+    elif not base["bm25_ok"] and not base["same_sentence_ok"]:
+        base["reason"] = "bm25_e_stessa_frase_falliti"
+    elif not base["same_sentence_ok"]:
+        base["reason"] = "stessa_frase_oav_fallita"
+    elif not base["relation"]["ok"]:
+        base["reason"] = "relazione_non_dimostrata:" + base["relation"]["reason"]
+    else:
+        base["reason"] = "bm25_fallito"
+    return base
+
+
+def verifica_ancoraggio_n1(
+    text: str,
+    query: str,
+    source: Any,
+    *,
+    k1: float = ANCHOR_BM25_K1,
+    b: float = ANCHOR_BM25_B,
+    min_idf_coverage: float = ANCHOR_BM25_MIN_IDF_COVERAGE,
+    min_ratio_top: float = ANCHOR_BM25_MIN_RATIO_TOP,
+) -> Tuple[str, Dict[str, Any]]:
+    """Verifica le righe ``N<k>: <valore>`` di una risposta Matrioska finale.
+
+    Ogni riga il cui legame entita-valore non supera il doppio controllo
+    (BM25 + stessa frase O-A-V) viene sostituita con ``N<k>: NOT FOUND``.
+    Le righe senza prefisso ``N<k>:`` (es. header [LEAF ...] o prosa) restano
+    intatte.
+
+    Tri-state (non e' un controllo di ancoraggio, non conta in checked_count):
+    una riga ``N<k>: `` vuota/solo etichetta e' riscritta ``N<k>: MISSING_FIELD``
+    con entry status="missing_field"; un'assenza dichiarata (NOT FOUND/MISSING/
+    NONE/NULL, registro estensibile) resta invariata con entry
+    status="not_found_declared", result="NOT FOUND". Conteggi additivi in meta:
+    ``missing_field_count``, ``not_found_declared_count``.
+    """
+    policy = _anchor_policy(k1, b, min_idf_coverage, min_ratio_top)
+    cleaned_q = _clean_anchor_query(query)
+    raw_targets = _targets_deterministic(query) if query else []
+    target_map: Dict[str, Tuple[Optional[str], str]] = {}
+    for i, tg in enumerate(raw_targets, 1):
+        loc, ask = _target_pair(tg)
+        target_map[f"N{i}"] = (loc if loc != ask else None, ask)
+    # Tri-state anche senza termini query: silenzio/assenza dichiarata non
+    # sono controlli di ancoraggio, non servono termini per classificarli.
+    no_terms = not cleaned_q and not target_map
+
+    lines = str(text or "").splitlines()
+    out_lines: List[str] = []
+    entries: List[Dict[str, Any]] = []
+    checked = verified = rejected = 0
+    missing_fields = not_found_decls = 0
+    for ln in lines:
+        tri = _ancoraggio_riga_tristate(ln)
+        if tri is not None:
+            new_ln, tri_entry = tri
+            out_lines.append(new_ln)
+            entries.append(tri_entry)
+            if tri_entry["status"] == "missing_field":
+                missing_fields += 1
+            else:
+                not_found_decls += 1
+            continue
+        if no_terms:
+            out_lines.append(ln)
+            continue
+        m = _ANCHOR_N_LINE_RE.match(ln)
+        if not m:
+            out_lines.append(ln)
+            continue
+        lead, label, _num, sep, raw_val = m.groups()
+        val_norm = _norm_sep(_strip_md_edge(raw_val))
+        if not val_norm or val_norm in _ANCHOR_SKIP_VALUES:
+            out_lines.append(ln)
+            continue
+        loc, tg_q = target_map.get(label, (None, cleaned_q or str(query or "")))
+        if not _tokens_ancoraggio(tg_q) and not (loc and _tokens_ancoraggio(loc)):
+            out_lines.append(ln)
+            continue
+        res = verifica_ancoraggio_valore(
+            raw_val, tg_q, source, locator=loc,
+            k1=k1, b=b, min_idf_coverage=min_idf_coverage, min_ratio_top=min_ratio_top,
+        )
+        checked += 1
+        entry = dict(res)
+        entry["label"] = label
+        if res["verified"]:
+            verified += 1
+            entry["result"] = raw_val.strip()
+            out_lines.append(ln)
+        else:
+            rejected += 1
+            entry["result"] = "NOT FOUND"
+            out_lines.append(f"{lead}{label}{sep}NOT FOUND")
+        entries.append(entry)
+
+    meta = {
+        "enabled": True,
+        "applied": checked > 0,
+        "method": "bm25+same_sentence_oav+relation",
+        "policy": policy,
+        "checked_count": checked,
+        "verified_count": verified,
+        "rejected_count": rejected,
+        "replaced_with_not_found": rejected,
+        "missing_field_count": missing_fields,
+        "not_found_declared_count": not_found_decls,
+        "entries": entries,
+        "reason": ("nessun_termine_query" if no_terms else
+                   "verificato" if checked > 0 else "nessuna_riga_N_valore"),
+    }
+    ultimo_ancoraggio.clear()
+    ultimo_ancoraggio.update(meta)
+    new_text = "\n".join(out_lines)
+    if str(text or "").endswith("\n") and not new_text.endswith("\n"):
+        new_text += "\n"
+    return new_text, meta
+
+
 _TARGET_LINE = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+(.+?)\s*$")
 _TARGET_PAIR = re.compile(r"^([A-Za-z0-9_]+)\s*\(([^()]+)\)\s*:\s*(.+)$")
 
@@ -2986,19 +3820,160 @@ def _stepwise_dir() -> Optional[Path]:
         return None
 
 
-def _stepwise_job_id(documento, question, targets, max_tokens, window, per_target, temperature, output_max=None) -> str:
-    manifest = {"doc": hashlib.sha256(str(documento).encode("utf-8", "replace")).hexdigest(),
-                "question": str(question),
-                "targets": [list(t) if isinstance(t, (tuple, list)) else t for t in targets],
-                "max_tokens": max_tokens, "window": window, "per_target": per_target,
-                "temperature": temperature, "output_max": output_max}
+# Registri whitelist estensibili (tuple di nomi, nessun tetto fisso): quali
+# attributi del client e quali campi del profilo cambiano i risultati e quindi
+# entrano nell'identita' del checkpoint. Mai api_key o altri segreti, mai
+# vars(client) in blocco.
+_STEPWISE_CLIENT_CONFIG_ATTRS = (
+    "n_ctx", "cognitive_limit", "ctx_margin", "auto_reduce", "auto_reduce_mode",
+    "auto_max_tokens", "spill", "spill_chars", "document_guarantee",
+    "max_output_chars", "max_reasoning_chars",
+)
+_STEPWISE_PROFILE_IDENTITY_FIELDS = (
+    "usable_budget", "chars_per_token", "answer_tokens",
+    "window_max_chars", "windows_per_target",
+)
+
+
+def _stepwise_normalize_base_url(base_url) -> Optional[str]:
+    """base_url canonica per l'identita': scheme/host minuscoli, userinfo,
+    query e fragment rimossi. I segreti (userinfo) non entrano mai
+    nell'identita'/checkpoint/meta. URL non interpretabile => None dichiarato."""
+    if base_url is None:
+        return None
+    raw = str(base_url).strip()
+    if not raw:
+        return None
+    from urllib.parse import urlsplit, urlunsplit
+    try:
+        parts = urlsplit(raw)
+        if not parts.netloc and "@" in raw.split("/", 1)[0]:
+            # Senza scheme "//" l'userinfo finirebbe nel path: riparsa come authority.
+            parts = urlsplit("//" + raw)
+        host = (parts.hostname or "").lower()
+        if ":" in host:
+            host = "[%s]" % host
+        if parts.port is not None:
+            host = "%s:%d" % (host, parts.port)
+        return urlunsplit((parts.scheme.lower(), host, parts.path, "", ""))
+    except ValueError:
+        return None
+
+
+def _stepwise_client_identity(client, profile=None, client_id=None) -> Dict[str, Any]:
+    """Identita' dichiarata del client per il manifest v2 del checkpoint.
+
+    Pura, deterministica, JSON-serializzabile, whitelist estensibile:
+    versione Bocconcini, tipo client, modello (``model`` o ``_model_seen``;
+    ignoto => None dichiarato, mai inventato), base_url normalizzata senza
+    userinfo/query/fragment, attributi di configurazione che cambiano i
+    risultati (solo se presenti, mai segreti), campi del profilo che cambiano
+    i risultati, e identita' esterna dichiarata via ``client_id``. Cio' che sta
+    fuori dal processo non e' visibile da qui: ``client_id`` e' una
+    dichiarazione, non una prova di cio' che il server esegue davvero.
+    """
+    from .ram_guard import _identity_value
+    cls = type(client)
+    model = getattr(client, "model", None) or getattr(client, "_model_seen", None) or None
+    config = {name: _identity_value(getattr(client, name))
+              for name in _STEPWISE_CLIENT_CONFIG_ATTRS if hasattr(client, name)}
+    prof: Dict[str, Any] = {}
+    if isinstance(profile, dict):
+        prof = {name: _identity_value(profile[name])
+                for name in _STEPWISE_PROFILE_IDENTITY_FIELDS if name in profile}
+    return {
+        "bocconcini_version": __version__,
+        "client_type": "%s.%s" % (cls.__module__, cls.__qualname__),
+        "model": _identity_value(model),
+        "base_url": _stepwise_normalize_base_url(getattr(client, "base_url", None)),
+        "config": config,
+        "profile": prof,
+        "declared": _identity_value(client_id) if client_id is not None else None,
+    }
+
+
+def _stepwise_manifest_base(documento, question, targets, max_tokens, window,
+                            per_target, temperature, output_max=None) -> Dict[str, Any]:
+    """Campi storici del manifest, condivisi da id v2 e id legacy."""
+    return {"doc": hashlib.sha256(str(documento).encode("utf-8", "replace")).hexdigest(),
+            "question": str(question),
+            "targets": [list(t) if isinstance(t, (tuple, list)) else t for t in targets],
+            "max_tokens": max_tokens, "window": window, "per_target": per_target,
+            "temperature": temperature, "output_max": output_max}
+
+
+def _stepwise_legacy_job_id(documento, question, targets, max_tokens, window,
+                            per_target, temperature, output_max=None) -> str:
+    """Id storico (manifest v1, senza identita' client): formula esatta
+    pre-fix, usata SOLO per rilevare checkpoint legacy, mai per riprenderli."""
+    manifest = _stepwise_manifest_base(documento, question, targets, max_tokens,
+                                       window, per_target, temperature, output_max)
     return hashlib.sha256(json.dumps(manifest, sort_keys=True, ensure_ascii=False)
                           .encode("utf-8", "replace")).hexdigest()[:24]
 
 
+def _stepwise_job_id(documento, question, targets, max_tokens, window, per_target,
+                     temperature, output_max=None, client_identity=None) -> str:
+    """Manifest v2: campi storici + manifest_version + identita' client.
+    Stessi ingressi => stesso id; ogni differenza di identita' (modello,
+    versione, configurazione, profilo, dichiarato) => id diverso, quindi un
+    checkpoint scritto da un altro modello/config non viene mai ripreso."""
+    manifest = _stepwise_manifest_base(documento, question, targets, max_tokens,
+                                       window, per_target, temperature, output_max)
+    manifest["manifest_version"] = 2
+    manifest["client"] = client_identity
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True, ensure_ascii=False)
+                          .encode("utf-8", "replace")).hexdigest()[:24]
+
+
+def _checkpoint_status(load: str = "not_started") -> Dict[str, Any]:
+    """Fabbrica pura dello stato checkpoint dichiarato in meta.
+
+    save_ok parte False (nessun salvataggio riuscito dichiarato): diventa True
+    solo dopo un salvataggio riuscito e torna False a ogni errore, che viene
+    aggiunto a save_errors (tipo + messaggio), mai ingoiato. La lista e'
+    limitata solo dai salvataggi tentati dal run stesso, nessun tetto fisso.
+    identity parte None (ritorni anticipati): diventa il dict identita' del
+    client appena il profilo e' noto, anche a checkpoint disabilitato.
+    """
+    return {"enabled": False, "load": load, "load_error": None,
+            "save_ok": False, "save_errors": [], "quarantined_path": None,
+            "identity": None}
+
+
+def _checkpoint_early_status() -> Dict[str, Any]:
+    """Stato per i ritorni anticipati: il checkpoint non e' mai partito."""
+    disabled = os.environ.get("BOCCONCINI_NO_CHECKPOINT") == "1"
+    return _checkpoint_status("disabled" if disabled else "not_started")
+
+
+def _quarantine_checkpoint(cp_path: Path) -> Tuple[Optional[str], Optional[str]]:
+    """Sposta il checkpoint corrotto a lato preservandone i byte.
+
+    Nome deterministico: nome originale + hash sha256 del contenuto (se il
+    contenuto non e' leggibile, timestamp ns). Se il nome esiste gia' (stesso
+    contenuto gia' quarantato) si aggiunge il timestamp ns: nessuna collisione,
+    nessun tetto di tentativi. Ritorna (percorso_quarantena, errore): su errore
+    il file corrotto NON viene toccato.
+    """
+    try:
+        try:
+            suffix = hashlib.sha256(cp_path.read_bytes()).hexdigest()[:16]
+        except OSError:
+            suffix = str(time.time_ns())
+        dest = cp_path.with_name(cp_path.name + ".corrupt-" + suffix)
+        if dest.exists():
+            dest = cp_path.with_name(dest.name + "-" + str(time.time_ns()))
+        cp_path.rename(dest)
+        return str(dest), None
+    except Exception as exc:
+        return None, "%s: %s" % (type(exc).__name__, exc)
+
+
 def ask_stepwise(client, documento: str, question: str, *, targets=None,
                  max_tokens: Optional[int] = None, window: Optional[int] = None, per_target: Optional[int] = None,
-                 temperature: float = TEMPERATURA_STEPWISE, output_max: Optional[int] = None) -> Dict[str, Any]:
+                 temperature: float = TEMPERATURA_STEPWISE, output_max: Optional[int] = None,
+                 client_id=None) -> Dict[str, Any]:
     """One target at a time, each in a FRESH context. Python keeps the findings.
 
     ``temperature`` default TEMPERATURA_STEPWISE (0.0): politica di qualita'
@@ -3013,6 +3988,16 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
     {"cap_applicato": False, "sorgente_output_max": "non_chiamato"} (scelta
     dichiarata: cap non applicato, modello mai chiamato).
 
+    Tri-state per target: meta["target_status"] (lista in ordine target di
+    {"label", "target", "status", "reason"}) distingue il silenzio del modello
+    (risposta vuota/etichetta senza campo => "missing_field", resa come
+    "N<k>: MISSING_FIELD") dall'assenza dichiarata ("not_found_declared", resa
+    come NOT FOUND) dal valore trovato ("found"); altri stati onesti:
+    "ungrounded_rejected", "no_windows", "not_processed". Precedenza tra
+    batch/supplemento: found > not_found_declared > ungrounded_rejected >
+    missing_field. Conteggi additivi in ogni ritorno:
+    meta["missing_field_count"], meta["not_found_declared_count"].
+
     The model never has to remember what it already did: every sub-task starts
     with an empty history and sees only the verbatim windows for ITS target.
     The answers accumulate outside the model, so nothing is ever evicted.
@@ -3025,20 +4010,53 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
     grounded findings so far with meta["stopped"], and an identical later call
     resumes an INTERRUPTED run from the checkpoint (a completed run is marked
     complete and never replayed). BOCCONCINI_NO_CHECKPOINT=1 disables it.
+
+    Checkpoint errors are DECLARED, never silent: every return carries
+    meta["checkpoint_status"] = {"enabled", "load" (absent/resumed/complete/
+    mismatch/corrupt/disabled/setup_error/not_started), "load_error",
+    "save_ok", "save_errors" (one entry per failed save, type + message),
+    "quarantined_path", "identity"}. A failed save is logged (logger
+    "bocconcini") and recorded, the run continues with its in-memory findings.
+    A corrupt checkpoint is quarantined (renamed aside, bytes preserved)
+    before a fresh one is written; if the quarantine rename fails, saving is
+    disabled for this run and the corrupt file is left untouched.
+
+    Checkpoint IDENTITY (manifest v2): the job id includes the model, the
+    Bocconcini version, the client configuration, the result-affecting profile
+    fields and the declared ``client_id``. An unknown model is declared None,
+    never invented; an external model behind a generic wrapper is not visible
+    from here and must be DECLARED via ``client_id=`` (e.g. "modello-x:v2").
+    The identity is a declaration, not proof of what the server actually runs.
+    It is recorded in meta["checkpoint_status"]["identity"] (also when
+    checkpointing is disabled; early non-fattibile returns may carry None) and
+    in every checkpoint save ("client_identity", "manifest_version": 2). An
+    incomplete checkpoint is resumed ONLY if job id, total parts AND stored
+    client identity all match; a missing or different stored identity is
+    declared load="mismatch" and the run proceeds fresh. Legacy checkpoints
+    (pre-fix manifest, no identity) are declared load="mismatch", their bytes
+    are preserved untouched, they are never resumed, and the fresh run writes
+    the new-identity checkpoint. Secrets never enter the identity: base_url is
+    normalized with userinfo/query/fragment stripped and api_key is never read.
     """
     output_max = _valida_output_max(output_max)
     low = documento.lower()
     # 1 messaggio = prompt singolo per batch di finestre (chat_full senza system).
     _p = matrioska_profile(client, n_messages=1)
+    # Identita' dichiarata del client (manifest v2): modello/versione/config/
+    # profilo/client_id entrano nel job id, un checkpoint di un altro modello
+    # o configurazione non viene mai ripreso in silenzio.
+    identity = _stepwise_client_identity(client, profile=_p, client_id=client_id)
     if not _p.get("fattibile", True):
         return {"text": "", "meta": {"targets": [], "label_map": {}, "findings": [],
                                      "sub_calls": 0, "biggest_prompt_chars": 0,
                                      "found_count": 0, "not_found_count": 0, "ungrounded_count": 0,
+                                     "target_status": [], "missing_field_count": 0, "not_found_declared_count": 0,
                                      "synth_tokens": 0, "supplement_calls": 0, "repair_calls": 0,
                                      "synth_valid": False, "fattibile": False,
                                      "stopped": "non fattibile: " + _p.get("motivo", ""),
                                      "ask_windows": {"cap_applicato": False, "sorgente_output_max": "non_chiamato"},
-                                     "checkpoint_resumed": 0, "checkpoint_path": None}}
+                                     "checkpoint_resumed": 0, "checkpoint_path": None,
+                                     "checkpoint_status": _checkpoint_early_status()}}
     # 6.10: nessun fallback 2000/12: valori espliciti del chiamante sempre
     # rispettati; campo profilo None/mancante senza parametro => non fattibile
     # dichiarato con i nomi dei campi, modello NON chiamato.
@@ -3056,6 +4074,7 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
         return {"text": "", "meta": {"targets": [], "label_map": {}, "findings": [],
                                      "sub_calls": 0, "biggest_prompt_chars": 0,
                                      "found_count": 0, "not_found_count": 0, "ungrounded_count": 0,
+                                     "target_status": [], "missing_field_count": 0, "not_found_declared_count": 0,
                                      "synth_tokens": 0, "supplement_calls": 0, "repair_calls": 0,
                                      "synth_valid": False, "fattibile": False,
                                      "stopped": ("non fattibile: il profilo non fornisce %s; "
@@ -3063,18 +4082,21 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
                                                  % (", ".join(c for c, _ in mancanti),
                                                     ", ".join(p for _, p in mancanti))),
                                      "ask_windows": {"cap_applicato": False, "sorgente_output_max": "non_chiamato"},
-                                     "checkpoint_resumed": 0, "checkpoint_path": None}}
+                                     "checkpoint_resumed": 0, "checkpoint_path": None,
+                                     "checkpoint_status": _checkpoint_early_status()}}
     if int(per_target) < 1 or int(window) < 1:
         return {"text": "", "meta": {"targets": [], "label_map": {}, "findings": [],
                                      "sub_calls": 0, "biggest_prompt_chars": 0,
                                      "found_count": 0, "not_found_count": 0, "ungrounded_count": 0,
+                                     "target_status": [], "missing_field_count": 0, "not_found_declared_count": 0,
                                      "synth_tokens": 0, "supplement_calls": 0, "repair_calls": 0,
                                      "synth_valid": False, "fattibile": False,
                                      "stopped": ("non fattibile: windows_per_target=%s, window_max_chars=%s "
                                                  "(usable_budget=%s): nessuna finestra presentabile"
                                                  % (per_target, window, _p.get("usable_budget"))),
                                      "ask_windows": {"cap_applicato": False, "sorgente_output_max": "non_chiamato"},
-                                     "checkpoint_resumed": 0, "checkpoint_path": None}}
+                                     "checkpoint_resumed": 0, "checkpoint_path": None,
+                                     "checkpoint_status": _checkpoint_early_status()}}
     if targets:
         # Target del chiamante: nessun filtro storico, nulla scartato qui.
         targets = list(targets)
@@ -3107,9 +4129,15 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
         })
     targets = list(targets)
     findings, calls, biggest = [], 0, 0
+    # Tri-state per target: label -> (status, reason); cls_by_label accumula
+    # le classificazioni delle risposte modello su primo passaggio+supplemento
+    # (precedenza: found > not_found_declared > ungrounded_rejected > missing_field).
+    statuses = {}
+    cls_by_label = {}
     first_pass_windows = {}
     evidence = {}
     ungrounded = []
+    anchor_events = []
     _tl=[_LEGGI,_CERCA,_SFOGLIA]+([_LEGGI_RAMO] if getattr(client,"spill",False) else [])
     # 6.10: room reale, nessun pavimento 64: se non entra nessuna
     # finestra, non fattibile dichiarato con i numeri, modello non chiamato.
@@ -3118,13 +4146,17 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
         return {"text": "", "meta": {"targets": targets, "label_map": {}, "findings": [],
                                      "sub_calls": 0, "biggest_prompt_chars": 0,
                                      "found_count": 0, "not_found_count": 0, "ungrounded_count": 0,
+                                     "target_status": [], "missing_field_count": 0, "not_found_declared_count": 0,
+                                     "target_status": _stepwise_target_status(targets, {}),
+                                     "missing_field_count": 0, "not_found_declared_count": 0,
                                      "synth_tokens": 0, "supplement_calls": 0, "repair_calls": 0,
                                      "synth_valid": False, "fattibile": False,
                                      "stopped": ("non fattibile: room reale %d token < 1 "
                                                  "(usable_budget=%s, max_tokens=%s): nessuna finestra presentabile"
                                                  % (room, _p.get("usable_budget"), max_tokens)),
                                      "ask_windows": {"cap_applicato": False, "sorgente_output_max": "non_chiamato"},
-                                     "checkpoint_resumed": 0, "checkpoint_path": None}}
+                                     "checkpoint_resumed": 0, "checkpoint_path": None,
+                                     "checkpoint_status": _checkpoint_early_status()}}
     rc=int(room*_p["chars_per_token"])
     # Paragraph separator as found in THIS document: blank line, else newline
     par_sep = "\n\n" if "\n\n" in documento else "\n"
@@ -3133,45 +4165,121 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
     cp_path, completed_t, job_id = None, {}, ""
     resumed = 0
     stopped = ""
+    cp_status = _checkpoint_early_status()
+    cp_status["identity"] = identity
     if os.environ.get("BOCCONCINI_NO_CHECKPOINT") != "1":
         try:
             from .ram_guard import load_checkpoint
-            job_id = _stepwise_job_id(documento, question, targets, max_tokens, window, per_target, temperature, output_max)
+            job_id = _stepwise_job_id(documento, question, targets, max_tokens, window, per_target, temperature, output_max,
+                                      client_identity=identity)
             cdir = _stepwise_dir()
-            if cdir is not None:
-                cp_path = cdir / (job_id + ".json")
-                try:
-                    old = load_checkpoint(cp_path)
-                except Exception:
-                    old = None
-                if old and old.get("job_id") == job_id and int(old.get("total_parts") or 0) == len(targets) \
-                        and not old.get("complete"):
-                    completed_t = dict(old.get("completed_parts") or {})
-                    calls = int(old.get("calls") or 0)
-                    biggest = int(old.get("biggest") or 0)
-        except Exception:
-            cp_path, completed_t = None, {}
+            if cdir is None:
+                raise RuntimeError("directory checkpoint non determinabile (_stepwise_dir)")
+            cp_path = cdir / (job_id + ".json")
+        except Exception as exc:
+            cp_path, completed_t, job_id = None, {}, ""
+            cp_status["load"] = "setup_error"
+            cp_status["load_error"] = "%s: %s" % (type(exc).__name__, exc)
+            log.warning("ask_stepwise: setup checkpoint fallito: %s", cp_status["load_error"])
+        else:
+            cp_status["enabled"] = True
+            try:
+                old = load_checkpoint(cp_path)
+            except Exception as exc:
+                old = None
+                cp_status["load"] = "corrupt"
+                cp_status["load_error"] = "%s: %s" % (type(exc).__name__, exc)
+                log.warning("ask_stepwise: checkpoint corrotto (%s): %s", cp_path, cp_status["load_error"])
+                qpath, qerr = _quarantine_checkpoint(cp_path)
+                cp_status["quarantined_path"] = qpath
+                if qerr is not None:
+                    # Quarantena fallita: niente salvataggi, il file corrotto
+                    # non viene sovrascritto (i byte restano al chiamante).
+                    cp_status["enabled"] = False
+                    cp_status["load_error"] += "; quarantena fallita: " + qerr
+                    log.warning("ask_stepwise: quarantena checkpoint fallita (%s): %s", cp_path, qerr)
+            if old is None:
+                if cp_status["load"] != "corrupt":
+                    cp_status["load"] = "absent"
+                    # Checkpoint legacy (manifest v1 senza identita'): se il
+                    # file al vecchio id esiste, mismatch dichiarato, byte
+                    # preservati, mai ripreso; il run riparte da zero.
+                    legacy_path = cdir / (_stepwise_legacy_job_id(
+                        documento, question, targets, max_tokens, window,
+                        per_target, temperature, output_max) + ".json")
+                    if legacy_path.exists():
+                        cp_status["load"] = "mismatch"
+                        cp_status["load_error"] = (
+                            "checkpoint legacy senza identita' modello/client (%s): "
+                            "non ripreso, byte preservati" % legacy_path)
+            elif old.get("complete"):
+                cp_status["load"] = "complete"
+            elif old.get("job_id") != job_id or int(old.get("total_parts") or 0) != len(targets):
+                cp_status["load"] = "mismatch"
+            elif old.get("client_identity") != identity:
+                # Identita' memorizzata assente o diversa (modello/versione/
+                # config/profilo/dichiarato): mai ripreso, run fresco.
+                cp_status["load"] = "mismatch"
+                cp_status["load_error"] = (
+                    "checkpoint senza identita' client: non ripreso"
+                    if "client_identity" not in old else
+                    "identita' client del checkpoint diversa da quella corrente: non ripreso")
+            else:
+                cp_status["load"] = "resumed"
+                completed_t = dict(old.get("completed_parts") or {})
+                calls = int(old.get("calls") or 0)
+                biggest = int(old.get("biggest") or 0)
 
     def _save_t(done=False):
-        if cp_path is None:
+        if cp_path is None or not cp_status["enabled"]:
             return
         try:
             from .ram_guard import save_checkpoint
             save_checkpoint(cp_path, {"job_id": job_id, "total_parts": len(targets),
                                       "completed_parts": completed_t,
                                       "calls": calls, "biggest": biggest,
-                                      "complete": bool(done)})
-        except Exception:
-            pass
+                                      "complete": bool(done),
+                                      "manifest_version": 2,
+                                      "client_identity": identity})
+        except Exception as exc:
+            msg = "%s: %s" % (type(exc).__name__, exc)
+            cp_status["save_ok"] = False
+            cp_status["save_errors"].append(msg)
+            log.warning("ask_stepwise: salvataggio checkpoint fallito (%s): %s", cp_path, msg)
+        else:
+            if not cp_status["save_errors"]:
+                cp_status["save_ok"] = True
 
     def _mark(label):
         completed_t[label] = {
             "findings": [list(f) for f in findings if f[0] == label],
             "evidence": [[l, v, e] for (l, v), e in evidence.items() if l == label],
             "ungrounded": [list(u) for u in ungrounded if u[0] == label],
+            "anchor_events": [dict(e) for e in anchor_events if e.get("label") == label],
             "windows": sorted(first_pass_windows.get(label, set())),
         }
         _save_t()
+
+    def _check_and_record(label, tg_key, gv, src_wins, loc):
+        kept_vals = []
+        loc_arg = loc if loc and loc != tg_key else None
+        for atomic in [x.strip() for x in str(gv).split("\n") if x.strip()]:
+            ares = verifica_ancoraggio_valore(atomic, tg_key, documento, locator=loc_arg)
+            ev = dict(ares)
+            ev["label"] = label
+            if ares["verified"]:
+                ev["result"] = atomic
+                kept_vals.append(atomic)
+            else:
+                ev["result"] = "NOT FOUND"
+                ungrounded.append((label, tg_key, atomic))
+            anchor_events.append(ev)
+        if kept_vals:
+            joined = "\n".join(kept_vals)
+            findings.append((label, tg_key, joined))
+            evidence.setdefault((label, joined), _evidence_for(joined, src_wins, loc))
+        else:
+            findings.append((label, tg_key, "NOT FOUND"))
 
     for idx, tg in enumerate(targets, 1):
         label = f"N{idx}"
@@ -3181,7 +4289,13 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
             for ev in entry.get("evidence") or []:
                 evidence.setdefault((ev[0], ev[1]), ev[2])
             ungrounded.extend(tuple(u) for u in entry.get("ungrounded") or [])
+            anchor_events.extend(dict(e) for e in entry.get("anchor_events") or [])
             first_pass_windows[label] = set(entry.get("windows") or [])
+            statuses[label] = _stepwise_stato_da_findings(label, findings, ungrounded)
+            # La dichiarazione persistita partecipa alla precedenza tra
+            # passaggi: un supplemento vuoto non cancella un NOT FOUND salvato.
+            cls_by_label[label] = ["found" if statuses[label][0] in ("found", "ungrounded_rejected")
+                                   else statuses[label][0]]
             resumed += 1
             continue
         locator, asked = _target_pair(tg)
@@ -3192,6 +4306,7 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
             wins = _merge_rr(wins, _find_windows(documento, low, qa, window, max_tokens, rc, per_target, par_sep))
         if not wins:
             findings.append((label, asked, "NOT FOUND"))
+            statuses[label] = ("no_windows", "nessuna finestra del documento per il target")
             _mark(label)
             continue
         wins = list(dict.fromkeys(wins))
@@ -3200,15 +4315,15 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
         else:
             wins = wins[:per_target]  # ordine di punteggio parziale, non riordinare
         first_pass_windows[label] = set(wins)  # cap must not split a score tie
-        # _dedup_by_overlap rimosso: Python informa il modello di TUTTE le finestre,
+        # Nessun dedup qui: Python informa il modello di TUTTE le finestre,
         # il modello decide cosa usare con contesto completo
         # Count by ACTUAL lengths, not nominal: if windows are smaller than expected,
         # more of them fit in rc.
-        # B2: NIENTE _pack_windows qui. Tagliare le finestre oltre rc
+        # B2: nessun taglio delle finestre oltre rc qui. Tagliarle
         # buttava quelle finali, dove sta il valore condizionato.
         # _ask_windows() le divide in batch da room token: piu' chiamate
         # solo quando serve, nessuna finestra persa.
-        registry=[f"{lab} ({k}): {v}" for lab,k,v in findings if v and v.strip() and v!="NOT FOUND"]
+        registry=[f"{lab} ({k}): {v}" for lab,k,v in findings if v and v.strip() and v not in ("NOT FOUND", _MISSING_FIELD)]
         try:
             v,n,g=_ask_windows(client,wins,asked,question,max_tokens,temperature,room,registry,locator=locator,output_max=output_max)
         except ModelError as exc:
@@ -3219,20 +4334,30 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
             stopped = "error: %s: %s" % (exc.kind, exc)
             break
         calls+=n;biggest=max(biggest,g)
+        cls_batch = []
         for tg_key, val in v:
+            cls = _classifica_risposta_modello(val)
+            cls_batch.append(cls)
+            if cls != "found":
+                # Silenzio/assenza dichiarata: nessun valore da radicare. Le
+                # parole dell'etichetta stanno nel documento, ma un'etichetta
+                # senza campo non e' una risposta con contenuto.
+                continue
             gv = _grounded_value(val, wins)
             if gv:
-                findings.append((label, tg_key, gv))
-                evidence.setdefault((label, gv), _evidence_for(gv, wins, locator))
+                _check_and_record(label, tg_key, gv, wins, locator)
             else:
                 ungrounded.append((label, tg_key, val))
+        cls_by_label[label] = cls_batch
+        statuses[label] = _stepwise_stato_target(label, findings, cls_batch)
+        _stepwise_sentinella(label, asked, findings, statuses[label][0])
         _mark(label)
 
     # Filter NOT FOUND and present only found values
     # Coverage-aware supplement: retry ONLY the labels with no grounded value.
     # The precise channel gets the whole budget: that is what differs from the
     # union pass, where a long anchor window could crowd it out.
-    have = {lab for lab, _k, _v in findings if _v != "NOT FOUND" and _v.strip()}
+    have = {lab for lab, _k, _v in findings if _v not in ("NOT FOUND", _MISSING_FIELD) and _v.strip()}
     supp = 0
     for idx, tg in enumerate(targets, 1):
         if stopped:
@@ -3247,7 +4372,7 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
         w2 = _find_windows(documento, low, qa, window, max_tokens, rc, per_target, par_sep)  # B2: niente pack, le finestre vanno tutte in _ask_windows
         if not w2 or set(w2) <= first_pass_windows.get(label, set()):
             continue  # stesse finestre gia scandite: ripeterle e solo costo
-        registry2=[f"{lab} ({k}): {v}" for lab,k,v in findings if v and v.strip() and v!="NOT FOUND"]
+        registry2=[f"{lab} ({k}): {v}" for lab,k,v in findings if v and v.strip() and v not in ("NOT FOUND", _MISSING_FIELD)]
         try:
             v2, n2, g2 = _ask_windows(client, w2, asked, question, max_tokens, temperature, room, registry2,locator=_loc,output_max=output_max)
         except ModelError as exc:
@@ -3256,27 +4381,67 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
             stopped = "error: %s: %s" % (exc.kind, exc)
             break
         calls += n2; biggest = max(biggest, g2); supp += 1
+        cls_batch = []
         for tg_key, val in v2:
+            cls = _classifica_risposta_modello(val)
+            cls_batch.append(cls)
+            if cls != "found":
+                continue
             gv = _grounded_value(val, w2)
             if gv:
-                findings.append((label, tg_key, gv))
-                evidence.setdefault((label, gv), _evidence_for(gv, w2, _loc))
+                _check_and_record(label, tg_key, gv, w2, _loc)
+            else:
+                ungrounded.append((label, tg_key, val))
+        # Precedenza tra passaggi: found vince su tutto; un NOT FOUND esplicito
+        # in un passaggio qualsiasi batte i batch vuoti; missing_field solo se
+        # ogni risposta e' stata vuota/etichetta senza campo.
+        cls_all = cls_by_label.get(label, []) + cls_batch
+        cls_by_label[label] = cls_all
+        statuses[label] = _stepwise_stato_target(label, findings, cls_all)
+        _stepwise_sentinella(label, asked, findings, statuses[label][0])
         _mark(label)
 
-    found = [(lab, k, v) for lab, k, v in findings if v != "NOT FOUND" and v.strip() != ""]
+    found = [(lab, k, v) for lab, k, v in findings
+             if v not in ("NOT FOUND", _MISSING_FIELD) and v.strip() != ""]
     found=list(dict.fromkeys(found))
+    target_status = _stepwise_target_status(targets, statuses)
+    missing_field_count = sum(1 for e in target_status if e["status"] == "missing_field")
+    not_found_declared_count = sum(1 for e in target_status if e["status"] == "not_found_declared")
     # Run senza errori: checkpoint marcato complete (mai riprodotto).
     # Run tagliato da errore forte: resta incompleto, la prossima chiamata riprende.
     _save_t(not stopped)
+    anchor_verified = sum(1 for e in anchor_events if e.get("verified"))
+    anchor_rejected = sum(1 for e in anchor_events if not e.get("verified"))
+    anchor_meta = {
+        "enabled": True,
+        "applied": bool(anchor_events),
+        "method": "bm25+same_sentence_oav+relation",
+        "policy": _anchor_policy(ANCHOR_BM25_K1, ANCHOR_BM25_B, ANCHOR_BM25_MIN_IDF_COVERAGE, ANCHOR_BM25_MIN_RATIO_TOP),
+        "checked_count": len(anchor_events),
+        "verified_count": anchor_verified,
+        "rejected_count": anchor_rejected,
+        "replaced_with_not_found": anchor_rejected,
+        "entries": anchor_events,
+    }
     if not found:
-        return {"text": "NOT FOUND", "meta": {"targets": list(targets), "label_map": {f"N{i}": t for i, t in enumerate(targets, 1)}, "findings": findings,
+        # Silenzio del modello: la riga MISSING_FIELD deve restare visibile,
+        # mai un "NOT FOUND" piatto che lo confonderebbe con assenza dichiarata.
+        nf_text = (_fallback_synth(found, targets, statuses)
+                   if missing_field_count else "NOT FOUND")
+        return {"text": nf_text, "meta": {"targets": list(targets), "label_map": {f"N{i}": t for i, t in enumerate(targets, 1)}, "findings": findings,
                                                "sub_calls": calls, "biggest_prompt_chars": biggest,
                                                "found_count": 0, "not_found_count": len(targets),
+                                               "ungrounded_count": len(ungrounded),
+                                               "target_status": target_status,
+                                               "missing_field_count": missing_field_count,
+                                               "not_found_declared_count": not_found_declared_count,
                                                "stopped": stopped, "checkpoint_resumed": resumed,
                                                "ask_windows": dict(ultimo_ask_windows),
-                                               "checkpoint_path": str(cp_path) if cp_path else None}}
+                                               "entity_anchoring": anchor_meta,
+                                               "checkpoint_path": str(cp_path) if cp_path else None,
+                                               "checkpoint_status": cp_status}}
 
-    righe, missing = _synth_rows(targets, found, evidence)
+    righe, missing = _synth_rows(targets, found, evidence, statuses)
     not_found_count = len(missing)
 
     # Sintesi DETERMINISTICA (genitore senza modello quando possibile).
@@ -3285,7 +4450,7 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
     # di COPIA affidato al modello aggiungeva 1-2 chiamate e il rischio di
     # deragliamento (meta-testo inglese) senza aggiungere informazione:
     # ora la risposta e' il draft stesso, nessuna chiamata, nessuna repair.
-    text = _fallback_synth(found, targets)
+    text = _fallback_synth(found, targets, statuses)
     synth_valid, synth_call, repair_calls = True, 0, 0
     _pf = matrioska_profile(client, n_messages=1)
     _pt = int(len(text) / _pf["chars_per_token"]) + furniture_tokens(client, [])
@@ -3293,9 +4458,14 @@ def ask_stepwise(client, documento: str, question: str, *, targets=None,
     return {"text": text, "meta": {"targets": list(targets), "label_map": {f"N{i}": t for i, t in enumerate(targets, 1)}, "findings": findings,
                                     "sub_calls": calls + synth_call + repair_calls, "biggest_prompt_chars": biggest,
                                     "found_count": len(found), "not_found_count": not_found_count, "ungrounded_count": len(ungrounded), "synth_tokens": synth_tokens, "supplement_calls": supp, "repair_calls": repair_calls, "synth_valid": synth_valid,
+                                    "target_status": target_status,
+                                    "missing_field_count": missing_field_count,
+                                    "not_found_declared_count": not_found_declared_count,
                                     "stopped": stopped, "checkpoint_resumed": resumed,
                                     "ask_windows": dict(ultimo_ask_windows),
-                                    "checkpoint_path": str(cp_path) if cp_path else None}}
+                                    "entity_anchoring": anchor_meta,
+                                    "checkpoint_path": str(cp_path) if cp_path else None,
+                                    "checkpoint_status": cp_status}}
 
 
 def matrioska_profile(client=None, chars_per_token=None, n_messages=None, politica=None):
@@ -3684,14 +4854,75 @@ def _budget_vista(budget: int, cpt: float, tools_tokens: int, max_tokens: int, r
     # Vista budget excludes read_tokens: vista shows metadata only
     return max(int(row_tokens), budget - rules_tokens - tools_tokens - max_tokens)
 
+def _split_to_room(text, room):
+    """Split text into contiguous pieces with estimate_tokens(piece) <= room.
+
+    Prefers sentence/newline boundaries, then whitespace boundaries, falling
+    back to a hard cut. Concatenating the pieces preserves ``text`` verbatim.
+    If a single character alone exceeds ``room``, it is emitted intact so
+    nothing is dropped and iteration always terminates.
+    """
+    if not text:
+        return [text]
+    pieces = []
+    pos, length = 0, len(text)
+    while pos < length:
+        if estimate_tokens(text[pos:]) <= room:
+            pieces.append(text[pos:])
+            break
+        if estimate_tokens(text[pos:pos + 1]) > room:
+            pieces.append(text[pos:pos + 1])
+            pos += 1
+            continue
+        lo, hi = pos + 1, length
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if estimate_tokens(text[pos:mid]) <= room:
+                lo = mid
+            else:
+                hi = mid - 1
+        max_end = lo
+        min_cut = pos + max(1, (max_end - pos) // 2)
+        chunk = text[pos:max_end]
+        cut = max_end
+        # 1) Confine di frase o a capo (mantiene punteggiatura/spazi a sinistra).
+        sent_cut = 0
+        for m in re.finditer(r'(?:\n+|[.!?;]+\s+)', chunk):
+            end = pos + m.end()
+            if end >= min_cut:
+                sent_cut = end
+        if sent_cut:
+            cut = sent_cut
+        elif max_end < length and not text[max_end].isspace():
+            # 2) Confine whitespace (mantiene lo spazio sul pezzo di sinistra).
+            for i in range(max_end - 1, pos, -1):
+                if text[i].isspace():
+                    cut = i + 1
+                    break
+        pieces.append(text[pos:cut])
+        pos = cut
+    return pieces
+
 def _fit_batches(wins, room):
-    """Pack windows into batches that fit room tokens. Nothing is dropped."""
+    """Pack windows into batches that fit room tokens. Nothing is dropped.
+
+    When room <= 0, returns one window per batch (declared safe fallback: no
+    splitting, no infinite loop, nothing dropped). When room > 0, each batch
+    satisfies sum(estimate_tokens(p)) <= room, except for an indivisible single
+    character that alone exceeds room (e.g. non-ASCII with room == 1), which is
+    isolated in its own batch.
+    """
+    if room <= 0:
+        return [[w] for w in wins]
     out, cur, used = [], [], 0
     for w in wins:
         n = estimate_tokens(w)
-        if cur and used + n > room:
-            out.append(cur); cur, used = [], 0
-        cur.append(w); used += n
+        parts = (w,) if n <= room else _split_to_room(w, room)
+        for p in parts:
+            pn = n if len(parts) == 1 else estimate_tokens(p)
+            if cur and used + pn > room:
+                out.append(cur); cur, used = [], 0
+            cur.append(p); used += pn
     if cur:
         out.append(cur)
     return out
