@@ -1,3 +1,21 @@
+## 5.0.9
+
+### Fixed
+- `trova_fatti`: word-form units are now found whole. The scan caught
+  symbol units (`184.6 kPa`, `21.5 °C`) and whole dates, but missed the
+  common forms used everywhere in real manuals: `80 litri`, `80 L`,
+  `65 gradi`, `24 mesi`, `2 anni`, `30 minuti`, `2 ore`, `100 euro`,
+  `100 €` — those numbers never became candidate facts. The declared
+  unit registries now include `L` and `€` (case-sensitive symbols) and
+  Italian/English spelled-out units, singular and plural (litro/litri,
+  grado/gradi, mese/mesi, anno/anni, minuto/minuti, ora/ore, euro,
+  giorno/giorni, settimana/settimane, chilometro/chilometri, metro/metri,
+  chilo/chili, grammo/grammi, percento; liter/liters, degree/degrees,
+  month/months, year/years, minute/minutes, hour/hours, day/days,
+  week/weeks, percent, euros). Prose is still not swallowed:
+  `5 cats and 3 dogs` yields no measurement.
+- Module and package version aligned at 5.0.9.
+
 ## 5.0.8
 
 ### Added

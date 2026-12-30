@@ -308,6 +308,17 @@ Italian edition: [README.it.md](README.it.md).
 - [John6666](https://huggingface.co/John6666) — first independent tester of the public kit (Hugging Face forum, 29 Dec 2026): full 10x run, 4/4 exact values plus a correct NOT FOUND, and three precise findings (weak anchoring check, trova_fatti missing a kPa value and a split date, empty field counted as missing_declared).
 - [nootxlm](https://huggingface.co/nootxlm) (1OF1 · Agent Embassy) — second independent tester, first on an ordinary home PC (16 GB RAM, Ministral 3 8B): 10x run, 4/4 exact values plus a declared NOT FOUND, independently confirming the trova_fatti scan misses.
 
+## What changed in 5.0.9
+
+- **`trova_fatti` scan: word-form units found whole.** Symbol units and
+  whole dates already worked; the common manual forms did not:
+  `80 litri`, `80 L`, `65 gradi`, `24 mesi`, `2 anni`, `30 minuti`,
+  `2 ore`, `100 euro`, `100 €` were missed, so those numbers never
+  became candidate facts. The declared unit registries now include
+  `L`, `€` and Italian/English spelled-out units (singular and plural).
+  Prose is still not swallowed: `5 cats and 3 dogs` is not a measurement.
+- Module and package version aligned at 5.0.9.
+
 ## What changed in 5.0.8
 
 - **Stronger value–object–attribute anchoring.** BM25 finds the sentence,

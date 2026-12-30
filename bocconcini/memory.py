@@ -1553,7 +1553,7 @@ def _filtra_chiama(roots: List[DocNode]) -> None:
 # dichiarate, non tetti numerici.
 
 # Registri linguistici estensibili (liste dichiarate, non tetti numerici).
-# _UNITA_MISURA: simboli SI/comuni, case-sensitive (la prosa non viene
+# _UNITA_MISURA: simboli SI/comuni e valuta, case-sensitive (la prosa non viene
 # inghiottita: "5 cats" non e' una misura). _UNITA_MISURA_ESTESA: unita'
 # scritte per esteso, uniche ammesse case-insensitive. Il pattern "misura"
 # e' costruito dai registri, unita' piu' lunghe prime (kPa vince su Pa,
@@ -1561,14 +1561,27 @@ def _filtra_chiama(roots: List[DocNode]) -> None:
 _UNITA_MISURA = (
     "Pa", "kPa", "MPa", "GPa", "bar", "mbar", "Nm", "N", "J", "kJ",
     "W", "kW", "MW", "V", "A", "Hz", "kHz", "MHz", "GHz",
-    "kg", "g", "mg", "t", "m", "km", "cm", "mm", "l", "ml",
-    "km/h", "m/s", "°C", "°F", "%", "TB", "GB", "MB", "KB",
+    "kg", "g", "mg", "t", "m", "km", "cm", "mm", "l", "L", "ml",
+    "km/h", "m/s", "°C", "°F", "%", "€", "TB", "GB", "MB", "KB",
     "rpm", "psi", "atm", "cal", "kcal", "Wh", "kWh", "Ah", "mAh",
     "Ω", "lm", "lux", "dB", "s", "ms", "min", "h",
 )
 _UNITA_MISURA_ESTESA = (
     "terawatt", "gigawatt", "megawatt", "kilowatt", "watt",
     "volt", "ampere", "ohm",
+    # Forme a parola IT, singolare e plurale (registro linguistico dichiarato).
+    "litro", "litri", "grado", "gradi", "mese", "mesi", "anno", "anni",
+    "minuto", "minuti", "ora", "ore", "euro", "secondo", "secondi",
+    "giorno", "giorni", "settimana", "settimane",
+    "chilometro", "chilometri", "metro", "metri",
+    "centimetro", "centimetri", "millimetro", "millimetri",
+    "chilo", "chili", "grammo", "grammi", "percento",
+    # Forme a parola EN, singolare e plurale.
+    "liter", "liters", "litre", "litres", "degree", "degrees",
+    "month", "months", "year", "years", "minute", "minutes",
+    "hour", "hours", "second", "seconds", "day", "days",
+    "week", "weeks", "kilometer", "kilometers", "metre", "metres",
+    "centimeter", "centimeters", "gram", "grams", "percent", "euros",
 )
 # Mesi EN+IT, forma piena e abbreviazioni comuni: registro estensibile.
 _MESI_DATA = (

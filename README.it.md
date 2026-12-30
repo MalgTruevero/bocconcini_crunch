@@ -276,6 +276,18 @@ Edizione inglese: [README.md](README.md).
 - [John6666](https://huggingface.co/John6666) — primo tester indipendente del kit pubblico (forum Hugging Face, 29 dic 2026): prova completa a 10x, 4/4 valori esatti più un NOT FOUND corretto, e tre segnalazioni precise (controllo di ancoraggio debole, trova_fatti che manca un valore in kPa e una data spezzata, campo vuoto contato come missing_declared).
 - [nootxlm](https://huggingface.co/nootxlm) (1OF1 · Agent Embassy) — secondo tester indipendente, primo su un normale PC di casa (16 GB di RAM, Ministral 3 8B): prova a 10x, 4/4 valori esatti più un NOT FOUND dichiarato, confermando in modo indipendente i valori mancati dalla scansione trova_fatti.
 
+## Cosa cambia in 5.0.9
+
+- **Scansione `trova_fatti`: unità a parola intere.** Simboli e date
+  intere già funzionavano; le forme comuni dei manuali no: `80 litri`,
+  `80 L`, `65 gradi`, `24 mesi`, `2 anni`, `30 minuti`, `2 ore`,
+  `100 euro`, `100 €` venivano persi e quei numeri non entravano mai
+  tra i fatti candidati. I registri dichiarati includono ora `L`, `€`
+  e le unità scritte per esteso in italiano e inglese (singolare e
+  plurale). La prosa non viene inghiottita: `5 cats and 3 dogs` non
+  è una misura.
+- Versione modulo e pacchetto allineata a 5.0.9.
+
 ## Cosa cambia in 5.0.8
 
 - **Ancoraggio valore–oggetto–attributo rafforzato.** BM25 trova la
