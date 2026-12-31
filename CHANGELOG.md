@@ -1,3 +1,27 @@
+## 5.1.0
+
+### Fixed
+- Natural-question windows now find the definition site. The CI suite
+  `tests/test_finestre_naturali.py` had been red since 5.0.5 (6/7): for
+  "versione della libreria" the four candidate windows never contained
+  the version value, which occurs exactly once at its definition
+  (`__version__ = "..."`), because prose windows merely mentioning both
+  words outscored it. That failure also masked the next CI suite
+  (cognitive ladder, 18 checks), which was skipped on every run.
+  `_partial_windows` now gives a declared definition bonus
+  (`PARTIAL_BONUS_DEFINIZIONE`) when the occurrence generating a window
+  is itself the assigned/defined name of a query term or synonym
+  (`__version__ = "5.1.0"`, `version: 8.8.8`, `base_url = "http://..."`);
+  after ":" only a literal string/number value counts, so a type
+  annotation (`version: str`) or a synonym map entry does not. A prose
+  mention with an assignment merely nearby gets no bonus, and an
+  unrelated assignment is not promoted. When the exact question phrase
+  appears in prose, the definition-aware partial windows are merged
+  alongside the channel windows instead of trusting prose alone.
+  Windows stay verbatim candidates; the model still decides.
+  Suite now 7/7, cognitive ladder runs again (18/18).
+- Module and package version aligned at 5.1.0.
+
 ## 5.0.9
 
 ### Fixed

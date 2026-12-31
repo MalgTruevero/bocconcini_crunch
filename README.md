@@ -282,7 +282,7 @@ python tests/test_bocconcini.py
 python tests/test_regressioni.py
 python tests/test_sintesi_ab.py
 python tests/benchmark_tank.py --no-model   # scan only, milliseconds
-python tests/test_finestre_naturali.py      # 6/7: known lexical-mismatch
+python tests/test_finestre_naturali.py      # 7/7 natural-question windows
                                             # failure ("versione della
                                             # libreria" does not surface the
                                             # __version__ line in the huge
@@ -307,6 +307,19 @@ Italian edition: [README.it.md](README.it.md).
 
 - [John6666](https://huggingface.co/John6666) — first independent tester of the public kit (Hugging Face forum, 29 Dec 2026): full 10x run, 4/4 exact values plus a correct NOT FOUND, and three precise findings (weak anchoring check, trova_fatti missing a kPa value and a split date, empty field counted as missing_declared).
 - [nootxlm](https://huggingface.co/nootxlm) (1OF1 · Agent Embassy) — second independent tester, first on an ordinary home PC (16 GB RAM, Ministral 3 8B): 10x run, 4/4 exact values plus a declared NOT FOUND, independently confirming the trova_fatti scan misses.
+
+## What changed in 5.1.0
+
+- **Natural questions find the definition site.** For a question like
+  "versione della libreria", candidate windows that merely mentioned
+  both words in prose used to outscore the one window containing the
+  actual definition (`__version__ = "5.1.0"`), so the value never
+  reached the model. A window whose occurrence is itself the
+  assigned/defined name of a query term now gets a declared definition
+  bonus; a type annotation or a nearby unrelated assignment does not.
+  The natural-windows suite is green again (7/7) and no longer masks
+  the cognitive-ladder suite in CI.
+- Module and package version aligned at 5.1.0.
 
 ## What changed in 5.0.9
 

@@ -39,7 +39,7 @@ __all__ = ["DocNode", "DocTree", "TreeError", "etichetta", "naviga", "albero_cod
            "ASK_WINDOWS_OUTPUT_MAX", "DEDUP_SOGLIA_OVERLAP", "HEADING_MAIUSCOLE_SOGLIA", "HEADING_PAROLE_MAX",
            "PARTIAL_OCCORRENZE_MAX", "PARTIAL_HALF_DIVISORE", "PARTIAL_HALF_MIN", "PARTIAL_HALF_MAX",
            "PARTIAL_TERMINE_RARO_MIN", "PARTIAL_PESO_RARO", "PARTIAL_PESO_DISTINCT",
-           "PARTIAL_BONUS_URL", "PARTIAL_BONUS_LOCALHOST", "PARTIAL_BONUS_PORTA", "PARTIAL_HITS_MAX",
+           "PARTIAL_BONUS_URL", "PARTIAL_BONUS_LOCALHOST", "PARTIAL_BONUS_PORTA", "PARTIAL_BONUS_DEFINIZIONE", "PARTIAL_HITS_MAX",
            "PARTIAL_RISULTATI_MIN", "PARTIAL_RISULTATI_MAX",
            "FIND_WINDOWS_PAROLA_MIN", "FIND_WINDOWS_VICINATO_DIVISORE", "FIND_WINDOWS_BORDO_DIVISORE",
            "FIND_WINDOWS_BORDO_MAX_CHAR", "FIND_WINDOWS_FALLBACK_RISULTATI",
@@ -230,6 +230,7 @@ PARTIAL_PESO_DISTINCT = 10       # peso per termine distinto presente
 PARTIAL_BONUS_URL = 15           # bonus assegnazione con URL http(s)
 PARTIAL_BONUS_LOCALHOST = 20     # bonus 127.0.0.1 / localhost nella finestra
 PARTIAL_BONUS_PORTA = 5          # bonus porta numerica :NN..NNNNN
+PARTIAL_BONUS_DEFINIZIONE = 100  # bonus definizione/assegnazione di un termine della domanda (una volta per finestra)
 PARTIAL_HITS_MAX = 20            # cap del contributo delle occorrenze totali
 PARTIAL_RISULTATI_MIN = 1        # risultati = max(MIN, min(MAX, per_target))
 PARTIAL_RISULTATI_MAX = 4        # tetto risultati per target
@@ -2583,7 +2584,15 @@ def _partial_windows(documento, low, q, rc, per_target):
     min(PARTIAL_HALF_MAX, rc // PARTIAL_HALF_DIVISORE)) con rc reale accanto
     nell'evidenza; punteggio distinct*PARTIAL_PESO_DISTINCT + rari
     (len >= PARTIAL_TERMINE_RARO_MIN, peso PARTIAL_PESO_RARO) + bonus
-    URL/localhost/porta + min(hits, PARTIAL_HITS_MAX); risultati
+    URL/localhost/porta + bonus PARTIAL_BONUS_DEFINIZIONE (una volta per
+    finestra) se l'occorrenza che genera la finestra e' essa stessa il nome
+    assegnato/definito di un termine della domanda o di un suo sinonimo
+    (match alla posizione dell'occorrenza, al piu' una virgoletta prima;
+    nome delimitato da non-lettere,
+    underscore/cifre ammessi, opzionalmente virgolettato, seguito da "="
+    non "=" (assegnazione) o da ":" che introduce un valore letterale,
+    stringa o numero, non un tipo né una tupla; ==, <=, >=, != esclusi)
+    + min(hits, PARTIAL_HITS_MAX); risultati
     max(PARTIAL_RISULTATI_MIN, min(PARTIAL_RISULTATI_MAX, per_target)).
     Evidenza additiva in ``ultimo_partial_windows``: tagliato/omesso !=
     assente, conteggi dichiarati, il testo integrale resta su disco.
@@ -2636,7 +2645,22 @@ def _partial_windows(documento, low, q, rc, per_target):
     if not positions:
         ultimo_partial_windows["motivo"] = "nessuna occorrenza dei termini"
         return []
+    # Il sito di definizione di un termine (nome assegnato, non menzione in
+    # prosa) e' quasi sempre la risposta: bonus dichiarato, una sola volta
+    # per finestra, e solo se l'occorrenza k che genera la finestra E' il
+    # nome assegnato (match a k, o a k-1 con una virgoletta): una menzione
+    # in prosa con un'assegnazione altrove nella finestra non prende bonus.
+    # Confine sinistro: non-lettera (underscore/cifre ammessi,
+    # quindi __version__ vale per "version"); destro: solo underscore/cifre
+    # prima di virgoletta/spazi/=/: (portale non vale per "porta").
+    # Dopo ":" il valore deve essere letterale (stringa/numero): un'annotazione
+    # di tipo (version: str) o una mappa di sinonimi ("versione": ("version",))
+    # non e' il valore cercato e non deve spodestare la vera definizione.
+    # Dopo "=" vale qualsiasi assegnazione, anche os.environ.get(...).
+    def_pats = [re.compile(r"(?<![a-zà-ù])[\"']?" + re.escape(t) + r"[0-9_]*[\"']?\s*(?:=(?!=)|:\s*[\"'\d])")
+                for t in terms]
     scored, seen = [], set()
+    con_definizione = 0
     for k in positions:
         a, b = max(0, k - half), min(len(documento), k + half)
         if (a, b) in seen:
@@ -2652,7 +2676,12 @@ def _partial_windows(documento, low, q, rc, per_target):
         assign = PARTIAL_BONUS_URL if re.search(r"=\s*[\"']?https?://", w_low) else 0
         assign += PARTIAL_BONUS_LOCALHOST if ("127.0.0.1" in w_low or "localhost" in w_low) else 0
         numeric = PARTIAL_BONUS_PORTA if re.search(r":\d{2,5}\b", w_low) else 0
-        scored.append((-(distinct * PARTIAL_PESO_DISTINCT + rare + assign + numeric + min(hits, PARTIAL_HITS_MAX)), a, documento[a:b].replace("\n", " ")))
+        definizione = PARTIAL_BONUS_DEFINIZIONE if any(
+            p.match(low, k) or (k > 0 and low[k - 1] in "\"'" and p.match(low, k - 1))
+            for p in def_pats
+        ) else 0
+        con_definizione += 1 if definizione else 0
+        scored.append((-(distinct * PARTIAL_PESO_DISTINCT + rare + assign + numeric + definizione + min(hits, PARTIAL_HITS_MAX)), a, documento[a:b].replace("\n", " ")))
     scored.sort()
     out, used = [], []
     for _score, a, w in scored:
@@ -2666,6 +2695,8 @@ def _partial_windows(documento, low, q, rc, per_target):
         "occorrenze_totali": len(positions), "occorrenze_tagliate": occorrenze_tagliate,
         "risultati_totali": len(scored), "risultati_mostrati": len(out),
         "risultati_omessi": len(scored) - len(out),
+        "bonus_definizione": PARTIAL_BONUS_DEFINIZIONE,
+        "finestre_con_definizione": con_definizione,
     })
     return out
 
@@ -2795,8 +2826,18 @@ def _find_windows(documento, low, q, window, max_tokens, rc, per_target, par_sep
                 "finestre_restituite": len(out),
             })
             return out
-        ultimo_find_windows.update({"finestre_totali": len(wins), "finestre_restituite": len(wins)})
-        return wins
+        # Frase esatta presente: puo' comparire nella prosa mentre il sito di
+        # definizione e' altrove. Affianca comunque le finestre del fallback
+        # parziale (definition-aware) senza tagliare le finestre del canale.
+        extra = _partial_windows(documento, low, q, rc, per_target)
+        out = list(dict.fromkeys(extra + wins))
+        ultimo_find_windows.update({
+            "fallback_partial_usato": True,
+            "finestre_totali": len(wins),
+            "finestre_omesse_fallback": 0,
+            "finestre_restituite": len(out),
+        })
+        return out
     ultimo_find_windows["fallback_partial_usato"] = True
     out = _partial_windows(documento, low, q, rc, per_target)
     ultimo_find_windows["finestre_restituite"] = len(out)
